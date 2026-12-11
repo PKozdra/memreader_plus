@@ -4,7 +4,7 @@
 #include "batch.h"
 #include "hook.h"
 
-enum { MAX_RELOCATE_SITES = 1024, MAX_PRIORITY = 1000, MAX_FIELD_NUMBER = 16777215, FIELD_BYTE = 1, FIELD_WORD = 4, WHEN_INDEX = 7 };
+enum { MAX_RELOCATE_SITES = 1024, MAX_PRIORITY = 1000, MAX_FIELD_NUMBER = 16777215, FIELD_BYTE = 1, FIELD_WORD = 4, WHEN_INDEX = 7, MAX_MEM_SIZE = 64 * 1024 * 1024 };
 
 enum { METATABLE_KEY, HANDLES_KEY, KEY_COUNT };
 
@@ -482,9 +482,8 @@ void send_echoes(lua_State *L, int previous)
 	lua_pop(L, 1);
 }
 
-static void echo_cave(lua_State *L, int owner, INT_PTR at, int spec)
+static void echo_listing(lua_State *L, int owner, const char *listing, int spec)
 {
-	const char *listing = cave_listing(at);
 	BOOL quiet;
 
 	lua_pushliteral(L, "echo");
@@ -525,7 +524,7 @@ static int new_cave(lua_State *L, int owner, const char *name, INT_PTR at, const
 	item = add_item(owner, name, ITEM_CAVE, at);
 	add_claim(item, at, copied, NULL, NULL);
 	if (spec)
-		echo_cave(L, owner, at, spec);
+		echo_listing(L, owner, cave_listing(at), spec);
 	push_value(L, VALUE_POINTER, (INT_PTR)start);
 	return 1;
 }
@@ -555,7 +554,8 @@ static int cave_step(lua_State *L, int owner, const char *name, int first, Batch
 	INT_PTR at;
 	int item;
 
-	note_use(L, USE_CAVE);
+	if (!batch)
+		note_use(L, USE_CAVE);
 	if (!spec)
 		code.bytes = luaL_checklstring(L, first + 1, &code.size);
 	why = target_at(L, first, &at);
@@ -1028,14 +1028,14 @@ static int create_function_hook(lua_State *L, INT_PTR at)
 	return 0;
 }
 
-static BOOL has_only_when_fields(lua_State *L)
+static BOOL has_only_when_fields(lua_State *L, int table)
 {
 	const char *key;
 
 	lua_pushnil(L);
-	while (lua_next(L, WHEN_INDEX)) {
+	while (lua_next(L, table)) {
 		key = lua_type(L, -2) == LUA_TSTRING ? lua_tostring(L, -2) : "";
-		if (strcmp(key, "arg") != 0 && strcmp(key, "reads") != 0 && strcmp(key, "set") != 0) {
+		if (strcmp(key, "arg") != 0 && strcmp(key, "reads") != 0 && strcmp(key, "set") != 0 && strcmp(key, "size") != 0) {
 			lua_pop(L, 2);
 			return FALSE;
 		}
@@ -1044,32 +1044,53 @@ static BOOL has_only_when_fields(lua_State *L)
 	return TRUE;
 }
 
-static BOOL is_key_type(int type)
+static BOOL is_key_type(int type, BOOL allow_word)
 {
-	return type == VALUE_POINTER || type == VALUE_INT64 || type == VALUE_UINT64;
+	if (type == VALUE_POINTER || type == VALUE_INT64 || type == VALUE_UINT64)
+		return TRUE;
+	return allow_word && (type == VALUE_UINT32 || type == VALUE_INT32);
 }
 
-static const char *when_argument(lua_State *L, const Signature *signature, LinkFilter *when)
+static const char *when_size(lua_State *L, int table, WhenCondition *cond)
 {
-	lua_Number number = 0;
+	lua_Number number;
 
-	lua_getfield(L, WHEN_INDEX, "arg");
-	if (lua_type(L, -1) == LUA_TNUMBER)
-		number = lua_tonumber(L, -1);
+	cond->size = 8;
+	lua_getfield(L, table, "size");
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		return NULL;
+	}
+	number = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0;
 	lua_pop(L, 1);
-	if (!is_whole(number, 1, signature->count) || !is_key_type(signature->arguments[(int)number - 1]))
-		return "when.arg must name a pointer, int64 or uint64 argument";
-	when->argument = (int)number - 1;
+	if (number != 4 && number != 8)
+		return "when.size must be 4 or 8";
+	cond->size = (int)number;
 	return NULL;
 }
 
-static const char *when_reads(lua_State *L, LinkFilter *when)
+static const char *when_argument(lua_State *L, int table, const Signature *signature, WhenCondition *cond)
+{
+	lua_Number number = 0;
+	BOOL allow_word = cond->read_count == 0 && cond->size == 4;
+
+	lua_getfield(L, table, "arg");
+	if (lua_type(L, -1) == LUA_TNUMBER)
+		number = lua_tonumber(L, -1);
+	lua_pop(L, 1);
+	if (!is_whole(number, 1, signature->count) || !is_key_type(signature->arguments[(int)number - 1], allow_word))
+		return allow_word ? "when.arg must name a pointer, int32, uint32, int64 or uint64 argument" : "when.arg must name a pointer, int64 or uint64 argument";
+	cond->argument = (int)number - 1;
+	return NULL;
+}
+
+static const char *when_reads(lua_State *L, int table, WhenCondition *cond)
 {
 	const char *why = NULL;
 	lua_Number number;
 	int i, count;
 
-	lua_getfield(L, WHEN_INDEX, "reads");
+	lua_getfield(L, table, "reads");
 	if (!lua_isnil(L, -1) && !lua_istable(L, -1))
 		why = "when.reads must be a list of offsets";
 	count = why || lua_isnil(L, -1) ? 0 : (int)lua_objlen(L, -1);
@@ -1082,28 +1103,31 @@ static const char *when_reads(lua_State *L, LinkFilter *when)
 		if (!is_whole(number, -MAX_WHEN_OFFSET, MAX_WHEN_OFFSET))
 			why = "when.reads must hold whole offsets from -16777215 to 16777215";
 		else
-			when->reads[i - 1] = (INT32)number;
+			cond->reads[i - 1] = (INT32)number;
 	}
 	lua_pop(L, 1);
-	when->read_count = why ? 0 : count;
+	cond->read_count = why ? 0 : count;
 	return why;
 }
 
-static const char *parse_when(lua_State *L, const Signature *signature, LinkFilter *when, int *set_index)
+static const char *parse_condition(lua_State *L, int table, const Signature *signature, WhenCondition *cond, int *set_index)
 {
 	const char *why;
 
-	memset(when, 0, sizeof *when);
-	if (!has_only_when_fields(L))
+	if (!lua_istable(L, table))
+		return "when conditions must be tables";
+	if (!has_only_when_fields(L, table))
 		return "when has an unknown field";
-	why = when_argument(L, signature, when);
+	why = when_size(L, table, cond);
 	if (!why)
-		why = when_reads(L, when);
+		why = when_reads(L, table, cond);
+	if (!why)
+		why = when_argument(L, table, signature, cond);
 	if (why)
 		return why;
-	lua_getfield(L, WHEN_INDEX, "set");
-	when->set = to_set(L, -1);
-	if (!when->set) {
+	lua_getfield(L, table, "set");
+	cond->set = to_set(L, -1);
+	if (!cond->set) {
 		lua_pop(L, 1);
 		return "when.set must be a pointer set";
 	}
@@ -1111,62 +1135,136 @@ static const char *parse_when(lua_State *L, const Signature *signature, LinkFilt
 	return NULL;
 }
 
-static int add_link(lua_State *L, int kind)
+static BOOL is_when_list(lua_State *L)
 {
-	Patcher *self = check_self(L);
+	BOOL list;
+
+	lua_rawgeti(L, WHEN_INDEX, 1);
+	list = !lua_isnil(L, -1);
+	lua_pop(L, 1);
+	return list;
+}
+
+static BOOL has_only_list_keys(lua_State *L, int count)
+{
+	lua_Number key;
+
+	lua_pushnil(L);
+	while (lua_next(L, WHEN_INDEX)) {
+		key = lua_type(L, -2) == LUA_TNUMBER ? lua_tonumber(L, -2) : 0;
+		lua_pop(L, 1);
+		if (!is_whole(key, 1, count)) {
+			lua_pop(L, 1);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+static const char *parse_when(lua_State *L, const Signature *signature, LinkFilter *when, int *set_indices)
+{
+	const char *why = NULL;
+	int top = lua_gettop(L), count, i;
+
+	memset(when, 0, sizeof *when);
+	if (!is_when_list(L)) {
+		when->count = 1;
+		why = parse_condition(L, WHEN_INDEX, signature, &when->conditions[0], &set_indices[0]);
+		if (why)
+			lua_settop(L, top);
+		return why;
+	}
+	count = (int)lua_objlen(L, WHEN_INDEX);
+	if (count > MAX_WHEN_CONDITIONS)
+		return "when takes at most 2 conditions";
+	if (!has_only_list_keys(L, count))
+		return "when has an unknown field";
+	when->count = count;
+	for (i = 0; i < count && !why; i++) {
+		int cond_index;
+
+		lua_rawgeti(L, WHEN_INDEX, i + 1);
+		cond_index = lua_gettop(L);
+		why = parse_condition(L, cond_index, signature, &when->conditions[i], &set_indices[i]);
+		if (!why) {
+			lua_remove(L, cond_index);
+			set_indices[i] = lua_gettop(L);
+		}
+	}
+	if (why)
+		lua_settop(L, top);
+	return why;
+}
+
+typedef struct {
+	const char *name;
+	INT_PTR at;
+	int priority;
 	Signature signature;
 	LinkFilter when;
-	const LinkFilter *filter = NULL;
-	const char *name, *why;
+	const LinkFilter *filter;
+	int set_indices[MAX_WHEN_CONDITIONS];
+} LinkSpec;
+
+static int install_link(lua_State *L, int owner, int kind, const LinkSpec *link)
+{
 	char holder[TAG_SIZE];
-	INT_PTR at;
-	size_t length;
-	int refused, priority, item, set_index = 0;
+	int item = find_item(owner, link->name), refused;
+	const char *why;
 	BOOL created;
 
-	note_use(L, USE_LINK);
-	parse_signature(L, luaL_checkstring(L, 3), &signature);
-	name = luaL_checklstring(L, 4, &length);
-	luaL_checktype(L, 5, LUA_TFUNCTION);
-	why = check_priority(L, 6, &priority);
-	if (why)
-		return refuse(L, why);
-	if (!lua_isnoneornil(L, WHEN_INDEX)) {
-		luaL_checktype(L, WHEN_INDEX, LUA_TTABLE);
-		why = parse_when(L, &signature, &when, &set_index);
-		if (why)
-			return refuse(L, why);
-		filter = &when;
-	}
-	if (batch_running())
-		return refuse(L, batch_busy);
-	flush_link_log(L);
-	if (!valid_name(name, length, ITEM_NAME_SIZE - 1))
-		return refuse(L, "name must be 1 to 47 letters, digits or underscores");
-	why = target_at(L, 2, &at);
-	if (why)
-		return refuse(L, why);
-	if (!at)
-		return refuse(L, "address is NULL");
-	item = find_item(self->owner, name);
-	if (item >= 0 && (item_at(item)->kind != kind || item_at(item)->at != at))
+	if (item >= 0 && (item_at(item)->kind != kind || item_at(item)->at != link->at))
 		return refuse(L, different_change);
-	if (item >= 0 && link_is_current(L, &signature, item, priority, 5, filter))
+	if (item >= 0 && link_is_current(L, &link->signature, item, link->priority, 5, link->filter))
 		return succeed(L);
 	if (item < 0 && !registry_room(0, 0))
 		return refuse(L, full_message);
-	if (item < 0 && claim_holder(at, (size_t)copied_length(at), -1, holder, sizeof holder))
+	if (item < 0 && claim_holder(link->at, (size_t)copied_length(link->at), -1, holder, sizeof holder))
 		return refuse_held(L, holder);
-	refused = create_function_hook(L, at);
+	refused = create_function_hook(L, link->at);
 	if (refused)
 		return refused;
 	created = item < 0;
 	if (created)
-		item = add_item(self->owner, name, kind, at);
-	why = attach_link(L, at, &signature, kind, priority, item, 5, filter, set_index);
+		item = add_item(owner, link->name, kind, link->at);
+	why = attach_link(L, link->at, &link->signature, kind, link->priority, item, 5, link->filter, link->set_indices);
 	if (why && created)
 		remove_item(item);
 	return why ? refuse(L, why) : succeed(L);
+}
+
+static int add_link(lua_State *L, int kind)
+{
+	Patcher *self = check_self(L);
+	LinkSpec link = { 0 };
+	const char *why;
+	size_t length;
+
+	note_use(L, USE_LINK);
+	parse_signature(L, 3, &link.signature);
+	link.name = luaL_checklstring(L, 4, &length);
+	luaL_checktype(L, 5, LUA_TFUNCTION);
+	why = check_priority(L, 6, &link.priority);
+	if (why)
+		return refuse(L, why);
+	if (!lua_isnoneornil(L, WHEN_INDEX)) {
+		luaL_checktype(L, WHEN_INDEX, LUA_TTABLE);
+		why = parse_when(L, &link.signature, &link.when, link.set_indices);
+		if (why)
+			return refuse(L, why);
+		link.filter = &link.when;
+	}
+	if (batch_running())
+		return refuse(L, batch_busy);
+	flush_link_log(L);
+	if (!valid_name(link.name, length, ITEM_NAME_SIZE - 1))
+		return refuse(L, "name must be 1 to 47 letters, digits or underscores");
+	why = target_at(L, 2, &link.at);
+	if (why)
+		return refuse(L, why);
+	if (!link.at)
+		return refuse(L, "address is NULL");
+	return install_link(L, self->owner, kind, &link);
 }
 
 static int l_prefix(lua_State *L)
@@ -1299,6 +1397,25 @@ static int l_remove_all(lua_State *L)
 	return failed ? 4 : 3;
 }
 
+static void push_link_fields(lua_State *L, int item)
+{
+	const Item *entry = item_at(item);
+
+	lua_pushnumber(L, (lua_Number)entry->priority);
+	lua_setfield(L, -2, "priority");
+	lua_pushnumber(L, (lua_Number)entry->calls);
+	lua_setfield(L, -2, "calls");
+	lua_pushnumber(L, (lua_Number)entry->skips);
+	lua_setfield(L, -2, "skips");
+	lua_pushnumber(L, (lua_Number)entry->errors);
+	lua_setfield(L, -2, "errors");
+	if (entry->errors) {
+		lua_pushstring(L, entry->error);
+		lua_setfield(L, -2, "error");
+	}
+	push_filter_fields(L, item);
+}
+
 static void push_row(lua_State *L, int item)
 {
 	const Item *entry = item_at(item);
@@ -1316,21 +1433,81 @@ static void push_row(lua_State *L, int item)
 	lua_setfield(L, -2, "state");
 	if (entry->kind == ITEM_ROW && row_handler_get())
 		row_handler_get()->describe(L, item);
-	if (entry->kind < ITEM_PREFIX)
-		return;
-	lua_pushnumber(L, (lua_Number)entry->priority);
-	lua_setfield(L, -2, "priority");
-	lua_pushnumber(L, (lua_Number)entry->calls);
-	lua_setfield(L, -2, "calls");
-	lua_pushnumber(L, (lua_Number)entry->skips);
-	lua_setfield(L, -2, "skips");
-	lua_pushnumber(L, (lua_Number)entry->errors);
-	lua_setfield(L, -2, "errors");
-	if (entry->errors) {
-		lua_pushstring(L, entry->error);
-		lua_setfield(L, -2, "error");
+	if (entry->kind == ITEM_MEM) {
+		lua_pushnumber(L, (lua_Number)entry->size);
+		lua_setfield(L, -2, "size");
 	}
-	push_filter_fields(L, item);
+	if (entry->kind == ITEM_PROC) {
+		const char *listing = proc_listing(entry->at);
+
+		if (listing) {
+			lua_pushstring(L, listing);
+			lua_setfield(L, -2, "listing");
+		}
+	}
+	if (entry->kind >= ITEM_PREFIX)
+		push_link_fields(L, item);
+}
+
+static int l_mem(lua_State *L)
+{
+	Patcher *self;
+	const char *name;
+	size_t size = 0;
+	int refused = open_change(L, &self, &name), item;
+	void *block;
+
+	if (refused)
+		return refused;
+	if (!parse_size_argument(L, 3, MAX_MEM_SIZE, &size))
+		return refuse(L, "size must be a whole number from 1 to 67108864 bytes");
+	item = find_item(self->owner, name);
+	if (item >= 0) {
+		if (item_at(item)->kind != ITEM_MEM || item_at(item)->size != (UINT32)size)
+			return refuse(L, different_change);
+		push_value(L, VALUE_POINTER, item_at(item)->at);
+		return 1;
+	}
+	if (!registry_room(0, 0))
+		return refuse(L, full_message);
+	block = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	if (!block)
+		return refuse(L, "out of memory");
+	item = add_item(self->owner, name, ITEM_MEM, (INT_PTR)block);
+	item_at(item)->size = (UINT32)size;
+	push_value(L, VALUE_POINTER, (INT_PTR)block);
+	return 1;
+}
+
+static int l_proc(lua_State *L)
+{
+	Patcher *self;
+	const char *name, *why;
+	BYTE *start = NULL;
+	int refused = open_change(L, &self, &name), item;
+
+	if (refused)
+		return refused;
+	luaL_checktype(L, 3, LUA_TTABLE);
+	note_use(L, USE_CAVE);
+	item = find_item(self->owner, name);
+	if (item >= 0) {
+		if (item_at(item)->kind != ITEM_PROC)
+			return refuse(L, different_change);
+		why = compare_asm_proc(L, (BYTE *)item_at(item)->at, 3);
+		if (why)
+			return refuse(L, why);
+		push_value(L, VALUE_POINTER, item_at(item)->at);
+		return 1;
+	}
+	if (!registry_room(0, 0))
+		return refuse(L, full_message);
+	if (try_asm_proc(L, self->owner, name, 3, &start) != CAVE_OK)
+		return refuse_with_message(L);
+	add_item(self->owner, name, ITEM_PROC, (INT_PTR)start);
+	echo_listing(L, self->owner, proc_listing((INT_PTR)start), 3);
+	push_value(L, VALUE_POINTER, (INT_PTR)start);
+	return 1;
 }
 
 static int l_row(lua_State *L)
@@ -1392,6 +1569,8 @@ static const luaL_Reg method_functions[] = {
 	{ "batch", l_batch },
 	{ "site", l_site },
 	{ "row", l_row },
+	{ "mem", l_mem },
+	{ "proc", l_proc },
 	{ "prefix", l_prefix },
 	{ "postfix", l_postfix },
 	{ "around", l_around },

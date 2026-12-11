@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 
-project(memreader_plus VERSION 0.15.2 LANGUAGES C ASM_MASM)
+project(memreader_plus VERSION 0.16.0 LANGUAGES C ASM_MASM)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -86,10 +86,12 @@ add_library(memreader_plus SHARED
 	src/asm/asm.h
 	src/asm/parse.c
 	src/asm/assemble.c
-	src/asm/lua.c)
+	src/asm/lua.c
+	"${PROJECT_BINARY_DIR}/version.rc")
 add_dependencies(memreader_plus game_import_lib)
 
 configure_file(src/config.h.in config.h @ONLY)
+configure_file(src/version.rc.in version.rc @ONLY)
 
 target_include_directories(memreader_plus PRIVATE
 	"${PROJECT_BINARY_DIR}"
@@ -116,7 +118,7 @@ if(MSVC)
 	target_compile_options(memreader_plus PRIVATE
 		"$<$<COMPILE_LANGUAGE:C>:${C_OPTIONS}>"
 		"$<$<COMPILE_LANGUAGE:ASM_MASM>:/W3;/WX>")
-	target_link_options(memreader_plus PRIVATE /MANIFEST:NO /LTCG /NOENTRY /NODEFAULTLIB /Brepro)
+	target_link_options(memreader_plus PRIVATE /LTCG /NODEFAULTLIB /Brepro)
 	target_compile_options(minhook PRIVATE /W3 /GS /GL /Gy /Brepro)
 	target_compile_options(zydis PRIVATE ${C_OPTIONS})
 	target_compile_options(asm_check PRIVATE ${C_OPTIONS})

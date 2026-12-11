@@ -77,19 +77,42 @@ static const char *function_name(lua_State *L, const char *what)
 	return "a Plus function";
 }
 
+static void format_caller(char *where, size_t size, const char *source, int line)
+{
+	char digits[16];
+	size_t n = 0, used = 0;
+	unsigned value = (unsigned)line;
+
+	if (size == 0)
+		return;
+	while (value > 0 && n < sizeof digits) {
+		digits[n++] = (char)('0' + (value % 10));
+		value /= 10;
+	}
+	while (used + 1 < size && source[used]) {
+		where[used] = source[used];
+		used++;
+	}
+	if (used + 1 < size)
+		where[used++] = ':';
+	while (n > 0 && used + 1 < size)
+		where[used++] = digits[--n];
+	where[used] = '\0';
+}
+
 void caller_position(lua_State *L, char *where, size_t size)
 {
 	DebugRecord frame;
 	int level;
 
-	strcpy_s(where, size, "unknown script");
 	for (level = 1; level <= MAX_CALLER_LEVELS && lua_getstack(L, level, &frame.fields); level++) {
 		if (lua_getinfo(L, "Sl", &frame.fields) && frame.fields.currentline > 0) {
 			frame.raw[DEBUG_RECORD_SIZE - 1] = '\0';
-			_snprintf_s(where, size, _TRUNCATE, "%s:%d", frame.fields.short_src, frame.fields.currentline);
+			format_caller(where, size, frame.fields.short_src, frame.fields.currentline);
 			return;
 		}
 	}
+	strcpy_s(where, size, "unknown script");
 }
 
 static BOOL already_logged(const char *line)

@@ -347,9 +347,15 @@ local result = mr.call(address, 'double(int32, float, pointer)', 5, 0.5, p)
 | `void` | (result only) | nothing |
 
 #### `call(address: pointer, signature: string, ...): result`
-Calls the function. At most 16 arguments, and the count must match the signature. `address` must be in executable memory: the game's code, a function in another DLL, a code cave, or the `original` that `hook_info` returns. Any other address is refused.
+Calls the function. At most 16 arguments, and the count must match the signature. `address` must be in executable memory: the game's code, a function in another DLL, a code cave, a proc, or the `original` that `hook_info` returns. Any other address is refused.
+#### `call_locked(lock: pointer, kind: string, address: pointer, signature: string, ...): result`
+Acquires the Windows lock at `lock`, calls `address` with the same signature and fault guard as `call`, and releases the lock before returning or raising a Lua error if the call crashes. `kind` is `'critical_section'` (for a `CRITICAL_SECTION`), `'srw_exclusive'` or `'srw_shared'` (for an `SRWLOCK`). `lock` must be writable and aligned to 8 bytes. `memreader_plus.supports.call_locked` is `true` on a Plus that has it.
 #### `alloc(size: float): pointer`
-Returns a pointer to `size` zeroed bytes (16-byte aligned, 1 byte to 16 MiB), for a function's arguments or results. Fill it with `write`. There is no `free`: the memory lives until the next game mode switch, and all `alloc` blocks of one mode together hold at most 16 MiB. Allocate a buffer once and reuse it.
+Returns a pointer to `size` zeroed bytes (aligned to 16 bytes, 1 byte to 16 MiB), for a function's arguments or results. Fill it with `write`. There is no `free`: the memory lives until the next game mode switch, and all `alloc` blocks of one mode together hold at most 16 MiB. Allocate a buffer once and reuse it.
+#### `virtual_alloc(size: float | int): pointer | nil, string`
+Allocates `size` zeroed readable and writable bytes with `VirtualAlloc` (1 byte to 512 MiB, accepted as a whole number or a typed integer). Unlike `alloc`, the block survives mode switches and stays allocated until you pass it to `virtual_free` or the game closes. At most 256 active blocks and 1 GiB in total across the session. Over a limit, or when Windows is out of memory, it answers `nil` and the reason (`at most 256 active virtual_alloc blocks`, `virtual_alloc total limit reached` or `out of memory`).
+#### `virtual_free(address: pointer): true | nil, string`
+Releases a block that `virtual_alloc` returned. Any other address answers `nil, 'address was not allocated by virtual_alloc'`.
 
 memreader Plus refuses an integer argument that it cannot pass on exactly. A plain number must be whole, below 16,777,216 and inside the type's range (`uint8` takes 0 to 255). Anything else is an error that names the argument. A hash written in the script, such as `0x61187b6d`, is already `0x61187b80` as a Lua number, and passing it on would call the game with a wrong value. Pass large values as typed values (`read_uint32(p, off, true)`, `add`) or as raw bytes (`'\109\123\24\97'`). Typed values and bytes are cut to the type like a C cast: a `uint32` of 300 passed as `uint8` gives 44. A string is read as raw bytes, not as digits: `'12'` is 12849.
 
@@ -688,13 +694,15 @@ factions:fill({ faction_a, faction_b }) -- pointers of the factions that need th
 p:around(at, 'void(pointer, pointer, pointer, int32, uint8)', 'scale_effects', fn, nil, { arg = 2, reads = { 0x10 }, set = factions })
 ```
 
-`arg` is the position of a `pointer`, `int64` or `uint64` argument in the signature. `reads` is a list of up to 4 whole offsets from -16777215 to 16777215. Plus starts with the argument, follows each offset in turn (the key becomes the 8 bytes found at the key plus the offset), and runs the link only when the final key is in the set. Before each read, Plus checks the key and the key plus the offset. If either is 0 or outside the range of user memory, Plus skips the read and the call does not pass. The final key is not read, so it only has to be in the set, and 0 never is. The test uses the arguments the game passed, before any `call:set`.
+`arg` is the position of a `pointer`, `int64` or `uint64` argument in the signature. `reads` is a list of up to 4 whole offsets from -16777215 to 16777215. `size` is `8` (the default) or `4`. Plus starts with the argument, follows each offset in turn (each step reads 8 bytes at the current key plus the offset, except the last read when `size` is `4`, which reads 4 bytes and extends them with zeros to 64 bits), and runs the link only when the final key is in the set. When `reads` is empty and `size` is `4`, `arg` may also name an `int32` or `uint32` argument. Before each read, Plus checks the key and the key plus the offset. If either is 0 or outside the range of user memory, Plus skips the read and the call does not pass. The final key is not read, so it only has to be in the set, and 0 never is. The test uses the arguments the game passed, before any `call:set`.
+
+`when` can also be a list of up to 2 condition tables, `{ { arg = 1, reads = { 0x10 }, set = a }, { arg = 2, size = 4, set = b } }`. Every condition in the list must pass. `memreader_plus.supports.link_when_and` is `true` on a Plus that takes a list and `size = 4`.
 
 When no link of an address passes, the game function runs without any Lua and without a count in `hook_info`. Links without a `when`, and `hook` callbacks, are never filtered, so an address that holds one still enters Lua on every call.
 
-`mr.pointer_set()` returns an empty set. `set:fill(list)` replaces the whole content with up to 262,144 pointers, `int64` or `uint64` values and returns `true`, or `nil` and the reason (`value 2 is not a pointer, int64 or uint64`, `at most 262144 values`), leaving the set as it was. `set:fill(true)` makes every key except 0 a member, and `set:fill({})` empties the set. `set:count()` returns the number of members, or `'all'` after `fill(true)`. Fill the set from state that every player's game shares, such as the first tick or an agreed option, never from a UI event or the local faction, because pointer values differ between machines and the choice of members must not.
+`mr.pointer_set()` returns an empty set. `set:fill(list)` replaces the whole content with up to 262,144 values and returns `true`, or `nil` and the reason, leaving the set as it was. Each value can be a pointer, `int64`, `uint64`, `int32`, `uint32`, or a whole number from 1 to 16,777,215 (an `int32` is stored as its 32 unsigned bits, matching a `size = 4` read). `set:fill(true)` makes every key except 0 a member, and `set:fill({})` empties the set. `set:count()` returns the number of members, or `'all'` after `fill(true)`. Fill the set from state that every player's game shares, such as the first tick or an agreed option, never from a UI event or the local faction, because pointer values differ between machines and the choice of members must not.
 
-If a read faults, Plus switches the filter off for that link until the next game mode. The link stays attached and its `errors` goes up by one, and every later call counts as not passing. `p:info(name)` and `patch_list` show `filtered` (calls that did not pass) and `when = { arg, reads, members = number | 'all', off = text | nil }`. An older Plus ignores `when` and runs the link on every call, so keep the link correct without the filter.
+If a read faults, Plus switches the filter off for that link until the next game mode. The link stays attached and its `errors` goes up by one, and every later call counts as not passing. `p:info(name)` and `patch_list` show `filtered` (calls that did not pass) and `when`. For one condition, `when` is `{ arg, reads, size, members = number | 'all', off = text | nil }` (`size` appears when it is `4`). For two conditions, `when` is a list of two `{ arg, reads, size, members }` tables, with `off` on the list when a read faulted. An older Plus ignores `when` and runs the link on every call, so keep the link correct without the filter.
 
 ### Changing code under an owner
 
@@ -705,6 +713,8 @@ p:cave(name, at, bytes)                        -- the cave's pointer | nil, why
 p:frame(name, at, grow)                        -- true | nil, why
 p:relocate(name, sites)                        -- true | nil, why
 p:site(name, at, fn, [priority])               -- true | nil, why
+p:mem(name, size)                              -- the block's pointer | nil, why
+p:proc(name, spec)                             -- the proc's pointer | nil, why
 ```
 
 #### `handle:patch(name: string, at, expected: string, bytes: string): true | nil, string [, string]`
@@ -714,7 +724,7 @@ Writes a whole number into a field of 1 byte (0 to 255) or 4 bytes (-16777215 to
 #### `handle:cave(name: string, at, code: string | table): pointer | nil, string`
 Like `code_cave`, with a name and an owner. It returns the cave's address. A repeated call with the same code returns the same address.
 
-`code` can also be a table with assembly text, `{ asm = text, values = {...}, source = 'script/my_mod/caves/tick.asm', bytes = hex_bytes, echo = false }`, where only `asm` is required. Plus assembles the text at the address of the cave (see `assemble`), so `call {target}` to a game function and `[rip + label]` work. The memory for such a cave lies within about 1.75 GB of `at`. Plus sets aside room for 64 of these caves next to the game's code when it loads, and only a cave past those 64 has to look for free memory. When no free memory is that close, the call answers `nil, "no free memory near the game's code for the cave"`, and every later cave near the same code gets the same answer at once until the game closes. `source` names the text in errors and in the listing, and defaults to `asm`. The assembled code must equal `bytes` if you pass them, or the call answers `nil, 'asm and bytes differ at +0x12'`.
+`code` can also be a table with assembly text, `{ asm = text, values = {...}, source = 'script/my_mod/caves/tick.asm', bytes = hex_bytes, echo = false }`, where only `asm` is required. Plus assembles the text at the address of the cave (see `assemble`), so `call {target}` to a game function and `[rip + label]` work. Plus first tries memory within about 1.75 GB of `at` and sets aside room for 64 caves next to the game's code when it loads. When no free memory is that close, for example when a player continues a campaign without visiting the main menu, Plus falls back to a pooled 64 KB block anywhere in memory (`memreader_plus.supports.far_caves` is `true`). Code that uses only local labels and `[rip + label]` data works there. If the text has a `call` or `jmp` to an external address more than 2 GB away, the call answers `nil` with an `out of rel32 reach of the cave` error that notes the far fallback. `source` names the text in errors and in the listing, and defaults to `asm`. The assembled code must equal `bytes` if you pass them, or the call answers `nil, 'asm and bytes differ at +0x12'`.
 
 An error in the text answers `nil` and `<source>:<line>:<column>: <what>`, and nothing is written. After a new cave goes in, Plus writes its listing once through `set_log`, starting with the owner in brackets, unless `echo` is `false`. `hook_info(at).listing` returns the same text. `memreader_plus.supports.cave_asm` is `true` on a Plus that takes the table. An older Plus raises an error for it.
 #### `handle:frame(name: string, at, grow: float): true | nil, string`
@@ -723,13 +733,17 @@ Like `grow_frame`. A function that a plain `grow_frame` call already grew answer
 Like `relocate_field`: the sites are `{ address, expected, bytes }`, where the address may be a target table. A relocation takes 1 to 1024 sites and checks all of them before it writes the first. An error says which site failed, as `site 3: ...`. The other threads are stopped while the sites are written, and if one write fails the earlier ones are put back.
 #### `handle:site(name: string, at, fn: function, [priority: float]): true | nil, string`
 Like `hook_site`, with a name and an owner: `fn(regs)` runs at the instruction at `at`. `priority` is stored and shown by `p:info`, and it does not change the order, because every callback of a site runs, newest first.
+#### `handle:mem(name: string, size: float | int): pointer | nil, string`
+Allocates `size` zeroed readable and writable bytes (1 byte to 64 MiB, accepted as a whole number or a typed integer) that stay at the same address for the whole game session. Calling it again in a later mode with the same name and size returns the same pointer. Passing a different size for an existing name answers `nil, 'the name is already used for a different change'`. `p:info(name)` shows `kind = 'mem'`, `state = 'stays'` and `size`. `memreader_plus.supports.mem` is `true` on a Plus that has it.
+#### `handle:proc(name: string, spec: table): pointer | nil, string`
+Assembles a standalone x64 procedure from the same `{ asm, values, source, bytes, echo }` table as an asm cave, without patching a site or appending a jump back, marks its memory executable and read only, and returns its address. You can invoke it with `call` or `call_locked`, or pass its address into game code. Plus tries memory near `Warhammer3.exe` first and falls back to far memory when none is free near the exe. Calling it again with the same assembled bytes returns the same pointer, and at most 256 procs can exist per game session (`at most 256 procs per game session`). `p:info(name)` shows `kind = 'proc'`, `state = 'stays'` and `listing`. A crash inside a proc names it in crash reports as `Plus proc <owner>/<name>, +0x<offset>`, with the source line when available. `memreader_plus.supports.proc` is `true` on a Plus that has it.
 
 Two things hold for all of these. A byte range that one change replaced is claimed. Another change over the same range, from the same owner or another, answers `nil, 'held by <owner>/<name>'` and writes nothing. A site only collides with a claim on the bytes it replaces, and sites can share an address. The first instructions of a function that is hooked run from the hook's copy, so a change there answers `nil` and `refused: the first bytes of a hooked function run from the hook's copy, so a change there would never run`.
 
 #### Removing
 
 #### `handle:remove(name: string): true | nil, string`
-Takes one change back. A patch or a set puts the saved bytes back, if the bytes there are still the ones you wrote. A link or a site is detached. A row is taken out of its table. A cave, a frame and a relocation can't be taken back, and the answer is `nil, 'stays for the session'`. An unknown name answers `nil, 'unknown name'`.
+Takes one change back. A patch or a set puts the saved bytes back, if the bytes there are still the ones you wrote. A link or a site is detached. A row is taken out of its table. A cave, a frame, a relocation, a `mem` block and a `proc` can't be taken back, and the answer is `nil, 'stays for the session'`. An unknown name answers `nil, 'unknown name'`.
 #### `handle:remove_all(): true | nil, string, removed: float, stays: float`
 Removes everything of the handle's owner that can be taken back. It returns `true`, the number removed and the number that stay. When a change could not be put back it returns `nil`, the reason and the two numbers.
 
@@ -819,6 +833,7 @@ The fields of an entry:
 | `size`, `low`, `high`, `before` | `value` | the field the mod sets later with `native.set`, and how many bytes before the site the checked opcode starts |
 | `signature` | `prefix`, `postfix`, `around`, `hook` | as for the methods |
 | `priority` | links and `site` | as for the methods |
+| `when` | `prefix`, `postfix`, `around` | a filter condition `{ arg, reads, size }` or a list of up to 2 conditions, without `set`. Pass `{ fn = callback, set = pointer_set }` to `install` or `install_feature` for one condition, or `{ fn = callback, sets = { set1, set2 } }` for a list |
 | `target`, `expect_target` | links | hook the target of the `E8` call at the site (`'call'`), the start of the function (`'start'`) or a pointer from a read, and check its first bytes |
 | `grow` | `frame` | bytes for `p:frame` |
 | `sites` | `relocate` | a list of `{ at, expect, bytes }` relative to the match |
@@ -840,7 +855,7 @@ If Plus can't stop the other threads or one of them is inside the code to be wri
 ### Looking at what is installed
 
 #### `handle:info(name: string): table | nil, string`
-Returns `{ owner, name, kind, at, state }` for one change, or `nil, 'unknown name'`. `kind` is `site`, `value`, `cave`, `patch`, `frame`, `relocate`, `prefix`, `postfix` or `around`. A prefix, postfix or around row also has `priority`, `calls`, `skips`, `errors` and, once it failed, `error`. `state` is one of these:
+Returns `{ owner, name, kind, at, state }` for one change, or `nil, 'unknown name'`. `kind` is `site`, `value`, `cave`, `patch`, `frame`, `relocate`, `row`, `mem`, `proc`, `prefix`, `postfix` or `around`. A `mem` row also has `size`, and a `proc` row has `listing`. A prefix, postfix or around row also has `priority`, `calls`, `skips`, `errors` and, once it failed, `error`. `state` is one of these:
 
 - `ours`: the bytes there are the ones you wrote.
 - `held`: the saved original bytes are back.
@@ -888,7 +903,7 @@ memreader Plus changes by owner:
 memreader Plus link running: my_army_mod/raise_limit (postfix) on Warhammer3.exe+0x1c4d0
 ```
 
-The counts come in the order links, values, caves, patches, frames and relocations (each site of a relocation counts). Caves and patches list up to 8 names with their addresses. `link not attached` counts links whose callback died with the last game mode. A row `?:` is a plain `code_cave` call, with the script line that made it. The `link running` line names the link that was running when the game crashed. The hook lines, patch and write lines and the frames inside a cave end with `, by <owner>/<name>`, and a plain cave with `, from <script line>`.
+The counts come in the order links, values, caves, patches, frames, relocations (each site of a relocation counts), rows, mem blocks and procs. Caves, patches and procs list up to 8 names with their addresses. `link not attached` counts links whose callback died with the last game mode. A row `?:` is a plain `code_cave` call, with the script line that made it. The `link running` line names the link that was running when the game crashed. The hook lines, patch and write lines and the frames inside a cave end with `, by <owner>/<name>`, and a plain cave with `, from <script line>`. A crash or stack frame inside a `proc` shows `Plus proc <owner>/<name>, +0x<offset>`, with the source line when available.
 
 ### Rules
 
@@ -1232,6 +1247,15 @@ Signed types divide as signed: `div(int32(-8), 2)` is -4. Division of a typed in
 
 The arithmetic and comparison functions also take `int64` and `uint64`. `uint64` compares and divides as unsigned: `div(uint64 0xFFFFFFFFFFFFFFFF, 2)` is 0x7FFFFFFFFFFFFFFF. A string used with an `int64` or `uint64` counts as its first 8 bytes.
 
+### Bitwise operations
+#### `band(a, b): typed value`
+#### `bor(a, b): typed value`
+#### `bxor(a, b): typed value`
+#### `bnot(a): typed value`
+#### `lshift(a, shift: float): typed value`
+#### `rshift(a, shift: float): typed value`
+Perform 64-bit bitwise AND, OR, XOR, NOT and shifts. `a` and `b` can be a typed integer, a pointer, a number, or raw little-endian bytes (up to 8 bytes). The result keeps the type of the first argument, or returns `uint64` when the first argument is a number or a string. `shift` must be a whole number from 0 to 63, and `rshift` fills the top bits with zeros.
+
 ### Comparison
 #### `eq(pointer, string:LPVOID): boolean`
 #### `eq(pointer, pointer): boolean`
@@ -1289,6 +1313,8 @@ return 1 + (entry - base) / entry_size
 The division is done in integers. An `entry_size` below 1 is an error.
 #### `read(pointer, [offset], bytes: float): string`
 Reads `bytes` from memory. The string holds raw data and is not null terminated. At most 16 MiB per call. A size below 1, NaN, or a size that is not a number gives `''`.
+#### `is_readable(pointer, [size: float]): boolean`
+Returns whether every page covering `size` bytes at `pointer` (default 1, up to 16 MiB) is committed and readable, without `PAGE_NOACCESS` or `PAGE_GUARD`. It queries Windows page protection instead of reading the memory, so it does not trigger an access violation.
 
 ### Writing
 #### `write(pointer, [offset], boolean)`
@@ -1311,7 +1337,7 @@ mr.write(ptr, 0x0100, mr.uint16(0x4000)) -- uint16 0x4000
 mr.write(ptr, 0x0100, mr.uint8(0x40)) -- uint8 0x40
 ```
 
-`write` also writes into the game's code, its read-only data and other modules. It copies directly when the memory is writable. Otherwise it makes the page writable for the write and restores the old protection, and when that fails it uses `WriteProcessMemory`. Memory that is not committed fails with `failed to write memory`. `patch` does the same for the exe and also checks the old bytes first.
+`write` also writes into the game's code, its read-only data and other modules. It copies directly when the memory is writable. Otherwise it makes the page writable for the write and restores the old protection, and for a write that spans more than two protected pages it patches one page at a time. Memory that is not committed fails with `failed to write memory`. `patch` does the same for the exe and also checks the old bytes first.
 
 A `write` into the first instructions of a function that memreader Plus has hooked is refused with a Lua error. The game runs those instructions from the hook's copy, so a change there would never run.
 
@@ -1340,6 +1366,10 @@ for module in mr.modules() do
 end
 ```
 The entries are plain tables. (In memreader 1.2 they are userdata with the same fields.)
+#### `module_export(module: string, name: string): pointer | nil`
+Returns the address of exported function `name` in the already loaded DLL `module`, or `nil` when the module is not loaded or does not export `name`.
+#### `build_id(): table`
+Returns `{ id = string, timestamp = uint32, image_size = uint32 }` read from `Warhammer3.exe`'s PE header. `id` formats them as `<8 hex timestamp>_<hex image_size>`, so scripts can key build checks on the exact executable.
 
 ### Misc: type
 #### `type(nil): 'nil'`
@@ -1416,7 +1446,7 @@ out(('took %.1f us'):format(mr.elapsed_us(start)))
 | `createtable(1e9)` | asks for about 16 GB | size hints capped at 2^20 each |
 | `read_rowidx` | divides in float: off by one above 16 MiB | integer division, and a row size below 1 is an error |
 | Padding bytes of typed values | not initialised | zeroed |
-| New functions | | `int64`, `uint64`, `is_null`, `read_int64`, `read_uint64`, `read_double`, `read_unistring`, `read_struct`, `read_vector`, `read_list`, `read_chain`, `find_pattern`, `find_patterns`, `function_start`, `read_original`, `call`, `alloc`, `hook`, `hook_next`, `unhook`, `hook_info`, `hook_depth`, `hook_site`, `code_cave`, `game_alloc`, `game_free`, `patch`, `relocate_field`, `grow_frame`, `commit_stack`, `hop_slots`, `capacity`, `vector_reserve`, `vector_insert`, `vector_erase`, `string_set`, `unistring_set`, `map_find_key`, `map_add_key`, `map_remove_key`, `list_insert`, `list_erase`, `read_pack_file`, `pack_file_exists`, `file_edit`, `file_edit_remove`, `file_edit_list`, `file_edit_preview`, `file_edit_apply`, `file_edit_status`, `set_file_edits`, `ticks`, `elapsed_us`, `set_crash_reports`, `set_crash_context`, `note_crash_event`, `set_crash_settings`, `write_runtime_report`, `assemble`, `disassemble`, `patcher`, `patch_list`, `patch_info`, `flush_log`, `pointer_set`, `slot_fits`, the field `plus_version` and the tables `twui` and `supports` |
+| New functions | | `int64`, `uint64`, `band`, `bor`, `bxor`, `bnot`, `lshift`, `rshift`, `is_null`, `is_readable`, `read_int64`, `read_uint64`, `read_double`, `read_unistring`, `read_struct`, `read_vector`, `read_list`, `read_chain`, `find_pattern`, `find_patterns`, `function_start`, `read_original`, `build_id`, `module_export`, `call`, `call_locked`, `alloc`, `virtual_alloc`, `virtual_free`, `hook`, `hook_next`, `unhook`, `hook_info`, `hook_depth`, `hook_site`, `code_cave`, `game_alloc`, `game_free`, `patch`, `relocate_field`, `grow_frame`, `commit_stack`, `hop_slots`, `capacity`, `vector_reserve`, `vector_insert`, `vector_erase`, `string_set`, `unistring_set`, `map_find_key`, `map_add_key`, `map_remove_key`, `list_insert`, `list_erase`, `read_pack_file`, `pack_file_exists`, `file_edit`, `file_edit_remove`, `file_edit_list`, `file_edit_preview`, `file_edit_apply`, `file_edit_status`, `set_file_edits`, `ticks`, `elapsed_us`, `set_crash_reports`, `set_crash_context`, `note_crash_event`, `set_crash_settings`, `write_runtime_report`, `assemble`, `disassemble`, `patcher`, `patch_list`, `patch_info`, `flush_log`, `pointer_set`, `slot_fits`, the field `plus_version` and the tables `twui` and `supports` |
 | Lua globals | `_G.memreader` | `_G.memreader_plus`, and `_G.memreader` for compatibility |
 | DLL in the game folder | `twwh3-memreader.dll`, rewritten only when the loaded `version` differs | `twwh3-memreader_plus.dll`, rewritten whenever its bytes differ from the pack |
 | Metatables | `memreader.module`, `memreader.snapshot` | none, so nothing collides when both DLLs load |

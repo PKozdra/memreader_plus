@@ -32,11 +32,11 @@ static const char *skip_spaces(const char *text)
 	return text;
 }
 
-static int signature_error(lua_State *L, const char *expected, const char *found)
+static int signature_error(lua_State *L, int arg, const char *expected, const char *found)
 {
 	if (*found)
-		return luaL_argerror(L, 2, lua_pushfstring(L, "expected %s, found '%s'", expected, found));
-	return luaL_argerror(L, 2, lua_pushfstring(L, "expected %s, found the end", expected));
+		return luaL_argerror(L, arg, lua_pushfstring(L, "expected %s, found '%s'", expected, found));
+	return luaL_argerror(L, arg, lua_pushfstring(L, "expected %s, found the end", expected));
 }
 
 static BOOL is_type_name(const char *start, size_t length, const char *name)
@@ -44,7 +44,7 @@ static BOOL is_type_name(const char *start, size_t length, const char *name)
 	return strlen(name) == length && strncmp(name, start, length) == 0;
 }
 
-static int parse_type(lua_State *L, const char **text)
+static int parse_type(lua_State *L, int arg, const char **text)
 {
 	const char *start = skip_spaces(*text);
 	const char *end = start;
@@ -53,7 +53,7 @@ static int parse_type(lua_State *L, const char **text)
 	while (!ends_name(*end))
 		end++;
 	if (end == start)
-		return signature_error(L, "a type", start);
+		return signature_error(L, arg, "a type", start);
 	for (type = 0; type < CALL_TYPE_COUNT; type++) {
 		if (is_type_name(start, (size_t)(end - start), call_type_name(type))) {
 			*text = skip_spaces(end);
@@ -61,45 +61,47 @@ static int parse_type(lua_State *L, const char **text)
 		}
 	}
 	lua_pushlstring(L, start, (size_t)(end - start));
-	return luaL_argerror(L, 2, lua_pushfstring(L, "unknown type '%s' in the signature", lua_tostring(L, -1)));
+	return luaL_argerror(L, arg, lua_pushfstring(L, "unknown type '%s' in the signature", lua_tostring(L, -1)));
 }
 
-static void add_argument(lua_State *L, const char **text, Signature *signature)
+static void add_argument(lua_State *L, int arg, const char **text, Signature *signature)
 {
-	int type = parse_type(L, text);
+	int type = parse_type(L, arg, text);
 
 	if (type == CALL_VOID)
-		luaL_argerror(L, 2, "'void' is only a result type");
+		luaL_argerror(L, arg, "'void' is only a result type");
 	if (signature->count == MAX_ARGUMENTS)
-		luaL_argerror(L, 2, lua_pushfstring(L, "more than %d arguments", MAX_ARGUMENTS));
+		luaL_argerror(L, arg, lua_pushfstring(L, "more than %d arguments", MAX_ARGUMENTS));
 	signature->arguments[signature->count++] = type;
 }
 
-static const char *parse_arguments(lua_State *L, const char *text, Signature *signature)
+static const char *parse_arguments(lua_State *L, int arg, const char *text, Signature *signature)
 {
 	text = skip_spaces(text);
 	if (*text == ')')
 		return text;
 	for (;;) {
-		add_argument(L, &text, signature);
+		add_argument(L, arg, &text, signature);
 		if (*text == ')')
 			return text;
 		if (*text != ',')
-			signature_error(L, "',' or ')'", text);
+			signature_error(L, arg, "',' or ')'", text);
 		text++;
 	}
 }
 
-void parse_signature(lua_State *L, const char *text, Signature *signature)
+void parse_signature(lua_State *L, int index, Signature *signature)
 {
+	const char *text = luaL_checkstring(L, index);
+
 	signature->count = 0;
-	signature->result = parse_type(L, &text);
+	signature->result = parse_type(L, index, &text);
 	if (*text != '(')
-		signature_error(L, "'(' after the result type", text);
-	text = parse_arguments(L, text + 1, signature);
+		signature_error(L, index, "'(' after the result type", text);
+	text = parse_arguments(L, index, text + 1, signature);
 	text = skip_spaces(text + 1);
 	if (*text)
-		signature_error(L, "the end after ')'", text);
+		signature_error(L, index, "the end after ')'", text);
 }
 
 static INT64 number_argument(lua_State *L, int index, int type)
@@ -322,27 +324,38 @@ void push_bits(lua_State *L, int type, UINT64 bits)
 	push_value(L, type, (INT64)bits);
 }
 
+static void pack_arguments(lua_State *L, const Signature *signature, int first, UINT64 *arguments)
+{
+	int given = lua_gettop(L) - first + 1;
+	int i;
+
+	if (given != signature->count)
+		luaL_error(L, "the signature takes %d %s, got %d", signature->count,
+			signature->count == 1 ? "argument" : "arguments", given);
+	for (i = 0; i < signature->count; i++)
+		arguments[i] = argument_bits(L, i + first, signature->arguments[i]);
+}
+
+static int push_call_result(lua_State *L, int type, UINT64 result, UINT64 float_result)
+{
+	if (type == CALL_VOID)
+		return 0;
+	push_bits(L, type, is_float_type(type) ? float_result : result);
+	return 1;
+}
+
 int call_with_signature(lua_State *L, INT_PTR function, const Signature *signature, int first)
 {
 	UINT64 arguments[MAX_ARGUMENTS] = { 0 };
 	UINT64 result = 0, float_result = 0;
 	Fault fault = { 0, 0, NULL };
-	int given = lua_gettop(L) - first + 1;
-	int i;
 
-	if (given != signature->count)
-		return luaL_error(L, "the signature takes %d %s, got %d", signature->count,
-			signature->count == 1 ? "argument" : "arguments", given);
-	for (i = 0; i < signature->count; i++)
-		arguments[i] = argument_bits(L, i + first, signature->arguments[i]);
+	pack_arguments(L, signature, first, arguments);
 	if (!function)
 		return luaL_argerror(L, 1, "function address is NULL");
 	if (!guarded_call(function, arguments, arguments, signature->count, &result, &float_result, &fault))
 		return call_crash_error(L, &fault);
-	if (signature->result == CALL_VOID)
-		return 0;
-	push_bits(L, signature->result, is_float_type(signature->result) ? float_result : result);
-	return 1;
+	return push_call_result(L, signature->result, result, float_result);
 }
 
 static int l_call(lua_State *L)
@@ -351,8 +364,8 @@ static int l_call(lua_State *L)
 	Signature signature;
 
 	note_use(L, USE_CALL);
-	parse_signature(L, luaL_checkstring(L, 2), &signature);
-	if (function && !in_exe_code(function) && !is_executable(function)) {
+	parse_signature(L, 2, &signature);
+	if (function && !in_exe_code(function) && !describe_proc_code((ULONG_PTR)function, NULL, 0) && !is_executable(function)) {
 		note_refusal(L, "call", function);
 		return luaL_argerror(L, 1, "refused: call takes only executable memory");
 	}
@@ -402,8 +415,107 @@ static int l_alloc(lua_State *L)
 	return 1;
 }
 
+enum LockKind { LOCK_CS, LOCK_SRW_EXCLUSIVE, LOCK_SRW_SHARED };
+
+static int parse_lock_kind(lua_State *L, int index)
+{
+	const char *name = luaL_checkstring(L, index);
+
+	if (strcmp(name, "critical_section") == 0)
+		return LOCK_CS;
+	if (strcmp(name, "srw_exclusive") == 0)
+		return LOCK_SRW_EXCLUSIVE;
+	if (strcmp(name, "srw_shared") == 0)
+		return LOCK_SRW_SHARED;
+	return luaL_argerror(L, index, "lock kind must be 'critical_section', 'srw_exclusive' or 'srw_shared'");
+}
+
+static void acquire_lock(INT_PTR lock, int kind)
+{
+	if (kind == LOCK_CS)
+		EnterCriticalSection((CRITICAL_SECTION *)lock);
+	else if (kind == LOCK_SRW_EXCLUSIVE)
+		AcquireSRWLockExclusive((SRWLOCK *)lock);
+	else
+		AcquireSRWLockShared((SRWLOCK *)lock);
+}
+
+static void release_lock(INT_PTR lock, int kind)
+{
+	if (kind == LOCK_CS)
+		LeaveCriticalSection((CRITICAL_SECTION *)lock);
+	else if (kind == LOCK_SRW_EXCLUSIVE)
+		ReleaseSRWLockExclusive((SRWLOCK *)lock);
+	else
+		ReleaseSRWLockShared((SRWLOCK *)lock);
+}
+
+static BOOL acquire_lock_guarded(INT_PTR lock, int kind, Fault *fault)
+{
+	BOOL ok = FALSE;
+
+	begin_guarded_call();
+	__try {
+		__try {
+			acquire_lock(lock, kind);
+			ok = TRUE;
+		} __except (catch_call_fault(GetExceptionInformation()->ExceptionRecord, fault)) {
+			if (fault->code == STATUS_GUARD_PAGE_VIOLATION)
+				restore_guard(fault->address);
+		}
+	} __finally {
+		end_guarded_call();
+	}
+	return ok;
+}
+
+static BOOL guarded_call_locked(INT_PTR lock, int kind, INT_PTR function, const UINT64 *arguments, int count,
+	UINT64 *result, UINT64 *float_result, Fault *fault)
+{
+	BOOL done = FALSE;
+
+	if (!acquire_lock_guarded(lock, kind, fault))
+		return FALSE;
+	__try {
+		done = guarded_call(function, arguments, arguments, count, result, float_result, fault);
+	} __finally {
+		release_lock(lock, kind);
+	}
+	return done;
+}
+
+static int l_call_locked(lua_State *L)
+{
+	INT_PTR lock = pointer_argument(L, 1);
+	int kind = parse_lock_kind(L, 2);
+	INT_PTR function = pointer_argument(L, 3);
+	Signature signature;
+	UINT64 arguments[MAX_ARGUMENTS] = { 0 };
+	UINT64 result = 0, float_result = 0;
+	Fault fault = { 0, 0, NULL };
+	size_t lock_size = kind == LOCK_CS ? sizeof(CRITICAL_SECTION) : sizeof(SRWLOCK);
+
+	note_use(L, USE_CALL);
+	if (!lock || !is_writable(lock, lock_size))
+		return luaL_argerror(L, 1, "lock address is not writable");
+	if ((lock & (INT_PTR)(sizeof(void *) - 1)) != 0)
+		return luaL_argerror(L, 1, "lock address must be pointer-aligned");
+	parse_signature(L, 4, &signature);
+	if (!function)
+		return luaL_argerror(L, 3, "function address is NULL");
+	if (!in_exe_code(function) && !describe_proc_code((ULONG_PTR)function, NULL, 0) && !is_executable(function)) {
+		note_refusal(L, "call_locked", function);
+		return luaL_argerror(L, 3, "refused: call_locked takes only executable memory");
+	}
+	pack_arguments(L, &signature, 5, arguments);
+	if (!guarded_call_locked(lock, kind, function, arguments, signature.count, &result, &float_result, &fault))
+		return call_crash_error(L, &fault);
+	return push_call_result(L, signature.result, result, float_result);
+}
+
 const luaL_Reg call_functions[] = {
 	{ "call", l_call },
+	{ "call_locked", l_call_locked },
 	{ "alloc", l_alloc },
 	{ NULL, NULL }
 };

@@ -7,10 +7,26 @@ enum {
 	STACK_BUFFER_SIZE = 1024,
 	MAX_READ_SIZE = 16 * 1024 * 1024,
 	IN_PLACE_STRING_TAG = 8,
-	MAX_UTF8_PER_WCHAR = 3
+	MAX_UTF8_PER_WCHAR = 3,
+	MAX_VIRTUAL_ALLOCS = 256
 };
 
-enum { WRITABLE = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY };
+enum {
+	WRITABLE = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY,
+	READABLE = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+};
+
+static const size_t MAX_VIRTUAL_CALL = 512 * 1024 * 1024;
+static const size_t MAX_VIRTUAL_TOTAL = 1024 * 1024 * 1024;
+
+typedef struct {
+	void *base;
+	size_t size;
+} VirtualBlock;
+
+static VirtualBlock virtual_blocks[MAX_VIRTUAL_ALLOCS];
+static int virtual_block_count;
+static size_t virtual_total;
 
 typedef struct {
 	INT_PTR data;
@@ -70,16 +86,47 @@ BOOL copy_memory(void *destination, INT_PTR address, size_t size)
 	return guarded_copy(destination, (const void *)address, size, FALSE);
 }
 
-BOOL is_writable(INT_PTR address, size_t size)
+static BOOL range_has_protection(INT_PTR address, size_t size, DWORD mask)
 {
 	MEMORY_BASIC_INFORMATION region;
-	INT_PTR at = address;
+	ULONG_PTR at = (ULONG_PTR)address, end = at + size;
 
-	while (at < address + (INT_PTR)size) {
+	if (!address || size == 0 || end < at)
+		return FALSE;
+	while (at < end) {
+		ULONG_PTR next;
+
 		if (!VirtualQuery((LPCVOID)at, &region, sizeof region) || region.State != MEM_COMMIT ||
-			!(region.Protect & WRITABLE) || (region.Protect & PAGE_GUARD))
+			!(region.Protect & mask) || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
 			return FALSE;
-		at = (INT_PTR)region.BaseAddress + (INT_PTR)region.RegionSize;
+		next = (ULONG_PTR)region.BaseAddress + region.RegionSize;
+		if (next <= at)
+			return FALSE;
+		at = next;
+	}
+	return TRUE;
+}
+
+BOOL is_writable(INT_PTR address, size_t size)
+{
+	return range_has_protection(address, size, WRITABLE);
+}
+
+static BOOL write_protected_chunks(INT_PTR address, const char *bytes, size_t size)
+{
+	SYSTEM_INFO system;
+	size_t done = 0;
+
+	if (!address || size == 0 || (ULONG_PTR)address + size < (ULONG_PTR)address)
+		return FALSE;
+	GetSystemInfo(&system);
+	while (done < size) {
+		size_t room = system.dwPageSize - (size_t)((ULONG_PTR)(address + (INT_PTR)done) & (ULONG_PTR)(system.dwPageSize - 1));
+		size_t step = size - done < room ? size - done : room;
+
+		if (!patch_memory(address + (INT_PTR)done, bytes + done, step))
+			return FALSE;
+		done += step;
 	}
 	return TRUE;
 }
@@ -91,7 +138,7 @@ BOOL write_memory(INT_PTR address, const void *source, size_t size)
 	if (direct && guarded_copy((void *)address, source, size, FALSE))
 		return TRUE;
 	return patch_memory(address, (const char *)source, size) ||
-		WriteProcessMemory(GetCurrentProcess(), (LPVOID)address, source, size, NULL);
+		write_protected_chunks(address, (const char *)source, size);
 }
 
 BOOL store_memory(INT_PTR address, const void *bytes, size_t size)
@@ -529,6 +576,85 @@ static int l_relocate_field(lua_State *L)
 	return 1;
 }
 
+static int l_is_readable(lua_State *L)
+{
+	INT_PTR address = pointer_argument(L, 1);
+	size_t size = lua_isnoneornil(L, 2) ? 1 : (size_t)whole_argument(L, 2, 1, MAX_READ_SIZE, "size");
+
+	lua_pushboolean(L, range_has_protection(address, size, READABLE));
+	return 1;
+}
+
+BOOL parse_size_argument(lua_State *L, int index, size_t limit, size_t *out)
+{
+	const TypedValue *value = to_value(L, index);
+
+	if (value && value->type != VALUE_POINTER) {
+		INT64 number = value_to_integer(value);
+		UINT64 size = value->type == VALUE_UINT64 ? value->uint64 : (number > 0 ? (UINT64)number : 0);
+
+		if (size == 0 || size > limit)
+			return FALSE;
+		*out = (size_t)size;
+		return TRUE;
+	}
+	if (lua_type(L, index) == LUA_TNUMBER) {
+		lua_Number raw = lua_tonumber(L, index);
+
+		if (!(raw >= 1 && raw <= (lua_Number)limit) || raw != (lua_Number)(INT64)raw)
+			return FALSE;
+		*out = (size_t)(INT64)raw;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static int fail_memory(lua_State *L, const char *why)
+{
+	lua_pushnil(L);
+	lua_pushstring(L, why);
+	return 2;
+}
+
+static int l_virtual_alloc(lua_State *L)
+{
+	size_t size = 0;
+	void *block;
+
+	if (!parse_size_argument(L, 1, MAX_VIRTUAL_CALL, &size))
+		return luaL_argerror(L, 1, "size must be a whole number from 1 to 536870912 bytes");
+	if (virtual_block_count == MAX_VIRTUAL_ALLOCS)
+		return fail_memory(L, "at most 256 active virtual_alloc blocks");
+	if (size > MAX_VIRTUAL_TOTAL - virtual_total)
+		return fail_memory(L, "virtual_alloc total limit reached");
+	block = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	if (!block)
+		return fail_memory(L, "out of memory");
+	virtual_blocks[virtual_block_count].base = block;
+	virtual_blocks[virtual_block_count].size = size;
+	virtual_block_count++;
+	virtual_total += size;
+	push_value(L, VALUE_POINTER, (INT_PTR)block);
+	return 1;
+}
+
+static int l_virtual_free(lua_State *L)
+{
+	INT_PTR address = pointer_argument(L, 1);
+	int i;
+
+	for (i = 0; i < virtual_block_count; i++) {
+		if ((INT_PTR)virtual_blocks[i].base == address) {
+			VirtualFree(virtual_blocks[i].base, 0, MEM_RELEASE);
+			virtual_total -= virtual_blocks[i].size;
+			virtual_blocks[i] = virtual_blocks[--virtual_block_count];
+			lua_pushboolean(L, 1);
+			return 1;
+		}
+	}
+	return fail_memory(L, "address was not allocated by virtual_alloc");
+}
+
 const luaL_Reg memory_functions[] = {
 	{ "read_float", l_read_float },
 	{ "read_pointer", l_read_pointer },
@@ -547,6 +673,9 @@ const luaL_Reg memory_functions[] = {
 	{ "read_array", l_read_array },
 	{ "read_rowidx", l_read_rowidx },
 	{ "read", l_read },
+	{ "is_readable", l_is_readable },
+	{ "virtual_alloc", l_virtual_alloc },
+	{ "virtual_free", l_virtual_free },
 	{ "write", l_write },
 	{ "patch", l_patch },
 	{ "relocate_field", l_relocate_field },

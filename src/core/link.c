@@ -144,21 +144,34 @@ static BOOL in_user_space(UINT64 address)
 
 static void filter_fault_text(char *out, size_t size, const LinkFilter *when)
 {
-	_snprintf_s(out, size, _TRUNCATE, "when: read at 0x%llx faulted (read %d); the link is off until the next mode",
-		(unsigned long long)when->fault_at, when->fault_read);
+	if (when->count > 1)
+		_snprintf_s(out, size, _TRUNCATE, "when: condition %d read at 0x%llx faulted (read %d); the link is off until the next mode",
+			when->fault_condition + 1, (unsigned long long)when->fault_at, when->fault_read);
+	else
+		_snprintf_s(out, size, _TRUNCATE, "when: read at 0x%llx faulted (read %d); the link is off until the next mode",
+			(unsigned long long)when->fault_at, when->fault_read);
 }
 
-static int follow_reads(LinkFilter *when, UINT64 key, UINT64 *result)
+static int follow_reads(LinkFilter *when, int which, UINT64 key, UINT64 *result)
 {
+	const WhenCondition *cond = &when->conditions[which];
 	volatile UINT64 current = key, address = 0;
 	volatile int index = 0, outcome = FILTER_READ;
 	Fault fault = { 0, 0, NULL };
 
+	if (cond->read_count == 0) {
+		*result = cond->size == 4 ? (UINT64)(UINT32)key : key;
+		return FILTER_READ;
+	}
 	__try {
-		for (; index < when->read_count && outcome == FILTER_READ; index++) {
-			address = current + (UINT64)(INT64)when->reads[index];
+		for (; index < cond->read_count && outcome == FILTER_READ; index++) {
+			BOOL narrow = index == cond->read_count - 1 && cond->size == 4;
+
+			address = current + (UINT64)(INT64)cond->reads[index];
 			if (!in_user_space(current) || !in_user_space(address))
 				outcome = FILTER_STOPPED;
+			else if (narrow)
+				current = *(const UINT32 *)address;
 			else
 				current = *(const UINT64 *)address;
 		}
@@ -166,6 +179,7 @@ static int follow_reads(LinkFilter *when, UINT64 key, UINT64 *result)
 		if (fault.code == STATUS_GUARD_PAGE_VIOLATION)
 			restore_guard(fault.address);
 		when->broken = TRUE;
+		when->fault_condition = which;
 		when->fault_read = index + 1;
 		when->fault_at = address;
 		outcome = FILTER_FAULTED;
@@ -191,16 +205,23 @@ static void note_filter_fault(const Callback *callback)
 static BOOL passes(const Callback *callback, const HookFrame *frame, const Signature *signature)
 {
 	LinkFilter *when = callback->when;
-	UINT64 key;
-	int outcome;
+	int i;
 
 	if (when->broken)
 		return FALSE;
-	key = argument_slot(frame, when->argument, signature->arguments[when->argument]);
-	outcome = follow_reads(when, key, &key);
-	if (outcome == FILTER_FAULTED)
-		note_filter_fault(callback);
-	return outcome == FILTER_READ && key != 0 && set_has(when->set, key);
+	for (i = 0; i < when->count; i++) {
+		const WhenCondition *cond = &when->conditions[i];
+		UINT64 key = argument_slot(frame, cond->argument, signature->arguments[cond->argument]);
+		int outcome = follow_reads(when, i, key, &key);
+
+		if (outcome == FILTER_FAULTED) {
+			note_filter_fault(callback);
+			return FALSE;
+		}
+		if (outcome != FILTER_READ || key == 0 || !set_has(cond->set, key))
+			return FALSE;
+	}
+	return TRUE;
 }
 
 static UINT32 blocked_links(Hook *hook, const HookFrame *frame)
@@ -806,19 +827,23 @@ static const char *check_room(const Hook *hook, int old)
 	return "at most 32 links on this address";
 }
 
-static int pin_filter(lua_State *L, const LinkFilter *when, int set_index, LinkFilter **pinned)
+static int pin_filter(lua_State *L, const LinkFilter *when, const int *set_indices, LinkFilter **pinned)
 {
+	int i;
+
 	*pinned = lua_newuserdata(L, sizeof **pinned);
 	**pinned = *when;
-	lua_createtable(L, 1, 0);
-	lua_pushvalue(L, set_index);
-	lua_rawseti(L, -2, 1);
+	lua_createtable(L, when->count, 0);
+	for (i = 0; i < when->count; i++) {
+		lua_pushvalue(L, set_indices[i]);
+		lua_rawseti(L, -2, i + 1);
+	}
 	lua_setfenv(L, -2);
 	return luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
 const char *attach_link(lua_State *L, INT_PTR at, const Signature *signature, int kind, int priority, int item, int function_index,
-	const LinkFilter *when, int set_index)
+	const LinkFilter *when, const int *set_indices)
 {
 	Hook *hook = find_hook(at);
 	Item *entry = item_at(item);
@@ -843,7 +868,7 @@ const char *attach_link(lua_State *L, INT_PTR at, const Signature *signature, in
 	lua_pushvalue(L, function_index);
 	function = luaL_ref(L, LUA_REGISTRYINDEX);
 	if (when)
-		filter = pin_filter(L, when, set_index, &pinned);
+		filter = pin_filter(L, when, set_indices, &pinned);
 	if (others == 0 && hook->running == 0) {
 		hook->signature = *signature;
 		if (old < 0) {
@@ -878,12 +903,25 @@ const char *attach_link(lua_State *L, INT_PTR at, const Signature *signature, in
 	return NULL;
 }
 
+static BOOL same_condition(const WhenCondition *a, const WhenCondition *b)
+{
+	return a->argument == b->argument && a->size == b->size && a->set == b->set && a->read_count == b->read_count &&
+		memcmp(a->reads, b->reads, sizeof a->reads[0] * (size_t)a->read_count) == 0;
+}
+
 static BOOL same_filter(const LinkFilter *a, const LinkFilter *b)
 {
+	int i;
+
 	if (!a || !b)
 		return a == b;
-	return a->argument == b->argument && a->set == b->set && a->read_count == b->read_count &&
-		memcmp(a->reads, b->reads, sizeof a->reads[0] * (size_t)a->read_count) == 0;
+	if (a->count != b->count)
+		return FALSE;
+	for (i = 0; i < a->count; i++) {
+		if (!same_condition(&a->conditions[i], &b->conditions[i]))
+			return FALSE;
+	}
+	return TRUE;
 }
 
 BOOL link_is_current(lua_State *L, const Signature *signature, int item, int priority, int function_index, const LinkFilter *when)
@@ -977,6 +1015,30 @@ int l_flush_log(lua_State *L)
 	return 0;
 }
 
+static void push_condition_fields(lua_State *L, const WhenCondition *cond)
+{
+	int i;
+
+	lua_createtable(L, 0, 5);
+	lua_pushnumber(L, (lua_Number)(cond->argument + 1));
+	lua_setfield(L, -2, "arg");
+	lua_createtable(L, cond->read_count, 0);
+	for (i = 0; i < cond->read_count; i++) {
+		lua_pushnumber(L, (lua_Number)cond->reads[i]);
+		lua_rawseti(L, -2, i + 1);
+	}
+	lua_setfield(L, -2, "reads");
+	if (cond->size == 4) {
+		lua_pushnumber(L, 4);
+		lua_setfield(L, -2, "size");
+	}
+	if (cond->set->all)
+		lua_pushliteral(L, "all");
+	else
+		lua_pushnumber(L, (lua_Number)cond->set->count);
+	lua_setfield(L, -2, "members");
+}
+
 static void add_filter_fields(lua_State *L, const Callback *callback, const Item *entry)
 {
 	const LinkFilter *when = callback->when;
@@ -985,20 +1047,15 @@ static void add_filter_fields(lua_State *L, const Callback *callback, const Item
 
 	lua_pushnumber(L, (lua_Number)entry->filtered);
 	lua_setfield(L, -2, "filtered");
-	lua_createtable(L, 0, 4);
-	lua_pushnumber(L, (lua_Number)(when->argument + 1));
-	lua_setfield(L, -2, "arg");
-	lua_createtable(L, when->read_count, 0);
-	for (i = 0; i < when->read_count; i++) {
-		lua_pushnumber(L, (lua_Number)when->reads[i]);
-		lua_rawseti(L, -2, i + 1);
+	if (when->count == 1) {
+		push_condition_fields(L, &when->conditions[0]);
+	} else {
+		lua_createtable(L, when->count, 1);
+		for (i = 0; i < when->count; i++) {
+			push_condition_fields(L, &when->conditions[i]);
+			lua_rawseti(L, -2, i + 1);
+		}
 	}
-	lua_setfield(L, -2, "reads");
-	if (when->set->all)
-		lua_pushliteral(L, "all");
-	else
-		lua_pushnumber(L, (lua_Number)when->set->count);
-	lua_setfield(L, -2, "members");
 	if (when->broken) {
 		filter_fault_text(text, sizeof text, when);
 		lua_pushstring(L, text);
@@ -1021,17 +1078,30 @@ static void add_read_text(Text *report, INT32 offset)
 	add_text(report, offset < 0 ? " [-0x%x]" : " [+0x%x]", offset < 0 ? -offset : offset);
 }
 
+static void add_condition_text(Text *report, const WhenCondition *cond)
+{
+	int i;
+
+	add_text(report, "arg %d", cond->argument + 1);
+	for (i = 0; i < cond->read_count; i++)
+		add_read_text(report, cond->reads[i]);
+	if (cond->size == 4)
+		add_text(report, " u32");
+	if (cond->set->all)
+		add_text(report, " in all");
+	else
+		add_text(report, " in %d", cond->set->count);
+}
+
 static void add_one_filter_text(Text *report, const LinkFilter *when)
 {
 	int i;
 
-	add_text(report, "arg %d", when->argument + 1);
-	for (i = 0; i < when->read_count; i++)
-		add_read_text(report, when->reads[i]);
-	if (when->set->all)
-		add_text(report, " in all");
-	else
-		add_text(report, " in %d", when->set->count);
+	for (i = 0; i < when->count; i++) {
+		if (i > 0)
+			add_text(report, " and ");
+		add_condition_text(report, &when->conditions[i]);
+	}
 	if (when->broken)
 		add_text(report, ", off: read at 0x%llx faulted", (unsigned long long)when->fault_at);
 }

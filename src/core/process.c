@@ -98,11 +98,46 @@ static int l_elapsed_us(lua_State *L)
 	return 1;
 }
 
+static int l_build_id(lua_State *L)
+{
+	const IMAGE_NT_HEADERS *headers = game_headers();
+	DWORD stamp = headers->FileHeader.TimeDateStamp;
+	DWORD size = headers->OptionalHeader.SizeOfImage;
+	char id[32];
+
+	_snprintf_s(id, sizeof id, _TRUNCATE, "%08X_%X", (unsigned)stamp, (unsigned)size);
+	lua_createtable(L, 0, 3);
+	lua_pushstring(L, id);
+	lua_setfield(L, -2, "id");
+	push_value(L, VALUE_UINT32, stamp);
+	lua_setfield(L, -2, "timestamp");
+	push_value(L, VALUE_UINT32, size);
+	lua_setfield(L, -2, "image_size");
+	return 1;
+}
+
+static int l_module_export(lua_State *L)
+{
+	const char *module_name = luaL_checkstring(L, 1);
+	const char *proc_name = luaL_checkstring(L, 2);
+	HMODULE module = GetModuleHandleA(module_name);
+	FARPROC proc = module ? GetProcAddress(module, proc_name) : NULL;
+
+	if (!proc) {
+		lua_pushnil(L);
+		return 1;
+	}
+	push_value(L, VALUE_POINTER, (INT_PTR)proc);
+	return 1;
+}
+
 const luaL_Reg process_functions[] = {
 	{ "modules", l_modules },
 	{ "ud_topointer", l_ud_topointer },
 	{ "ud_debug", l_ud_debug },
 	{ "ticks", l_ticks },
 	{ "elapsed_us", l_elapsed_us },
+	{ "build_id", l_build_id },
+	{ "module_export", l_module_export },
 	{ NULL, NULL }
 };

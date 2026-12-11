@@ -220,7 +220,7 @@ static const char *finish_cave(Program *p, const char *bytes, size_t size, BYTE 
 	if (why)
 		return why;
 	result->code = (size_t)p->code_size;
-	result->total = (size_t)(p->code_size + JUMP_BACK_SIZE + p->data_size);
+	result->total = (size_t)(p->code_size + (p->standalone ? 0 : JUMP_BACK_SIZE) + p->data_size);
 	if (result->total > room)
 		return "the cave is larger than its memory";
 	memcpy(out, p->image, result->total);
@@ -235,7 +235,7 @@ static const char *source_error(const Program *p, const char *source)
 	return cave_why;
 }
 
-const char *assemble_cave(lua_State *L, int spec, INT_PTR site, INT_PTR address, BYTE *out, size_t room, AssembledCave *result)
+const char *assemble_cave(lua_State *L, int spec, INT_PTR site, INT_PTR address, BYTE *out, size_t room, BOOL standalone, AssembledCave *result)
 {
 	int top = lua_gettop(L), values;
 	size_t length = 0, size = 0, ignored = 0;
@@ -254,6 +254,7 @@ const char *assemble_cave(lua_State *L, int spec, INT_PTR site, INT_PTR address,
 		why = "values must be a table";
 	else {
 		p = new_program(L, text, length, address, site, FALSE);
+		p->standalone = standalone;
 		why = run_program(L, p, values) ? finish_cave(p, bytes, size, out, room, result) : source_error(p, source);
 	}
 	lua_settop(L, top);

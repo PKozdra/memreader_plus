@@ -36,11 +36,11 @@ enum { INSTRUCTION_TEXT = 256, HOOK_CODE_TEXT = TAG_SIZE * 4 + 96 + INSTRUCTION_
 
 enum OwnerText { OWNER_NONE, OWNER_NAMED, OWNER_CALLER };
 
-enum ItemKind { ITEM_SITE, ITEM_VALUE, ITEM_CAVE, ITEM_PATCH, ITEM_FRAME, ITEM_RELOCATE, ITEM_ROW, ROW_KIND_COUNT, ITEM_PREFIX = ROW_KIND_COUNT, ITEM_POSTFIX, ITEM_AROUND, ITEM_KIND_COUNT };
+enum ItemKind { ITEM_SITE, ITEM_VALUE, ITEM_CAVE, ITEM_PATCH, ITEM_FRAME, ITEM_RELOCATE, ITEM_ROW, ITEM_MEM, ITEM_PROC, ROW_KIND_COUNT, ITEM_PREFIX = ROW_KIND_COUNT, ITEM_POSTFIX, ITEM_AROUND, ITEM_KIND_COUNT };
 
 enum { LINK_ERROR_SIZE = 256 };
 
-enum { SET_MEMBERS = 262144, MAX_WHEN_READS = 4, MAX_WHEN_OFFSET = 0xFFFFFF };
+enum { SET_MEMBERS = 262144, MAX_WHEN_CONDITIONS = 2, MAX_WHEN_READS = 4, MAX_WHEN_OFFSET = 0xFFFFFF };
 
 enum FrameResult { FRAME_OK, FRAME_BAD_AMOUNT, FRAME_OUTSIDE, FRAME_NO_FUNCTION, FRAME_REFUSED };
 
@@ -62,6 +62,7 @@ typedef struct {
 	int priority;
 	int attached;
 	INT_PTR at;
+	UINT32 size;
 	UINT32 calls;
 	UINT32 skips;
 	UINT32 filtered;
@@ -105,9 +106,16 @@ typedef struct {
 typedef struct {
 	int argument;
 	int read_count;
+	int size;
 	INT32 reads[MAX_WHEN_READS];
 	const PointerSet *set;
+} WhenCondition;
+
+typedef struct {
+	int count;
+	WhenCondition conditions[MAX_WHEN_CONDITIONS];
 	BOOL broken;
+	int fault_condition;
 	int fault_read;
 	UINT64 fault_at;
 } LinkFilter;
@@ -282,7 +290,7 @@ int push_unistring(lua_State *L, INT_PTR address);
 void push_read_error(lua_State *L, int result);
 
 const char *call_type_name(int type);
-void parse_signature(lua_State *L, const char *text, Signature *signature);
+void parse_signature(lua_State *L, int index, Signature *signature);
 int call_with_signature(lua_State *L, INT_PTR function, const Signature *signature, int first);
 void capture_code(INT_PTR address, BYTE *window);
 void remember_code(INT_PTR address, const BYTE *window);
@@ -299,6 +307,7 @@ int call_crash_error(lua_State *L, const Fault *fault);
 UINT64 call_game(lua_State *L, INT_PTR function, const UINT64 *arguments, int count);
 BOOL call_native(INT_PTR function, const UINT64 *arguments, int count, UINT64 *result, Fault *fault);
 BOOL write_memory(INT_PTR address, const void *source, size_t size);
+BOOL parse_size_argument(lua_State *L, int index, size_t limit, size_t *out);
 void *resize_block(void *block, size_t size);
 int chunk_room(const Chunks *chunks);
 void *chunk_slot(const Chunks *chunks, int index);
@@ -351,7 +360,7 @@ typedef struct {
 	char *listing;
 	CaveLine *lines;
 } AssembledCave;
-typedef const char *(*CaveAssembler)(lua_State *L, int spec, INT_PTR site, INT_PTR address, BYTE *out, size_t room, AssembledCave *result);
+typedef const char *(*CaveAssembler)(lua_State *L, int spec, INT_PTR site, INT_PTR address, BYTE *out, size_t room, BOOL standalone, AssembledCave *result);
 void register_cave_assembler(CaveAssembler assembler);
 typedef BOOL (*InstructionFormatter)(const BYTE *code, size_t size, ULONG_PTR address, char *out, size_t room);
 void register_instruction_formatter(InstructionFormatter formatter);
@@ -359,6 +368,12 @@ int try_asm_cave(lua_State *L, INT_PTR site, int spec, const char *tag, BYTE **s
 int prepare_asm_cave(lua_State *L, INT_PTR site, int spec);
 const char *compare_asm_cave(lua_State *L, INT_PTR site, int spec);
 void release_prepared_caves(void);
+int try_asm_proc(lua_State *L, int owner, const char *name, int spec, BYTE **start);
+const char *compare_asm_proc(lua_State *L, BYTE *start, int spec);
+const char *proc_listing(INT_PTR start);
+const CaveLine *cave_line_at(const CaveLine *lines, size_t offset);
+void append_cave_line(char *out, size_t size, const BYTE *base, const CaveLine *line);
+BOOL describe_proc_code(ULONG_PTR address, char *out, size_t size);
 void set_cave_listing(INT_PTR target, char *listing, CaveLine *lines);
 const char *cave_listing(INT_PTR target);
 size_t cave_length(INT_PTR target);
@@ -370,7 +385,7 @@ int callback_generation(void);
 void mark_callback(INT_PTR target, int item);
 int l_function_hook(lua_State *L);
 const char *attach_link(lua_State *L, INT_PTR at, const Signature *signature, int kind, int priority, int item, int function_index,
-	const LinkFilter *when, int set_index);
+	const LinkFilter *when, const int *set_indices);
 BOOL link_is_current(lua_State *L, const Signature *signature, int item, int priority, int function_index, const LinkFilter *when);
 void remove_link(int item);
 void push_filter_fields(lua_State *L, int item);

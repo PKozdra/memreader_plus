@@ -819,7 +819,7 @@ static int l_hook(lua_State *L)
 	Hook *hook;
 
 	note_use(L, USE_HOOK);
-	parse_signature(L, luaL_checkstring(L, 2), &signature);
+	parse_signature(L, 2, &signature);
 	luaL_checktype(L, 3, LUA_TFUNCTION);
 	if (!target)
 		return luaL_argerror(L, 1, "address is NULL");
@@ -954,7 +954,7 @@ static BOOL describe_hook(char *out, size_t size, const char *what, const Hook *
 	return TRUE;
 }
 
-static const CaveLine *line_at(const CaveLine *lines, size_t offset)
+const CaveLine *cave_line_at(const CaveLine *lines, size_t offset)
 {
 	for (; lines && lines->size; lines++) {
 		if (offset >= lines->offset && offset < (size_t)lines->offset + lines->size)
@@ -972,24 +972,34 @@ static void add_instruction_text(char *out, size_t size, const BYTE *code, size_
 		_snprintf_s(out + used, size - used, _TRUNCATE, ": %s", text);
 }
 
+void append_cave_line(char *out, size_t size, const BYTE *base, const CaveLine *line)
+{
+	size_t used = strlen(out);
+
+	if (line->data) {
+		_snprintf_s(out + used, size - used, _TRUNCATE, ", .data line %d", line->line);
+		return;
+	}
+	_snprintf_s(out + used, size - used, _TRUNCATE, ", line %d", line->line);
+	add_instruction_text(out, size, base + line->offset, line->size);
+}
+
 static BOOL describe_cave(char *out, size_t size, const Hook *hook, ULONG_PTR address)
 {
 	size_t offset = address - (ULONG_PTR)hook->cave, used;
-	const CaveLine *line = line_at(hook->lines, offset);
+	const CaveLine *line = cave_line_at(hook->lines, offset);
 
 	if (!out)
 		return TRUE;
 	describe_hook(out, size, "Plus code cave for", hook);
 	used = strlen(out);
 	_snprintf_s(out + used, size - used, _TRUNCATE, ", cave +0x%llx", (unsigned long long)offset);
-	used = strlen(out);
-	if (line && line->data)
-		_snprintf_s(out + used, size - used, _TRUNCATE, ", .data line %d", line->line);
-	else if (line) {
-		_snprintf_s(out + used, size - used, _TRUNCATE, ", line %d", line->line);
-		add_instruction_text(out, size, (const BYTE *)hook->cave + line->offset, line->size);
-	} else if (offset >= hook->cave_code && offset < hook->cave_code + JUMP_BACK_SIZE)
+	if (line) {
+		append_cave_line(out, size, (const BYTE *)hook->cave, line);
+	} else if (offset >= hook->cave_code && offset < hook->cave_code + JUMP_BACK_SIZE) {
+		used = strlen(out);
 		_snprintf_s(out + used, size - used, _TRUNCATE, ", the jump back");
+	}
 	return TRUE;
 }
 
@@ -1025,7 +1035,7 @@ BOOL describe_hook_code(ULONG_PTR address, char *out, size_t size)
 		if (original && address >= original && address < original + TRAMPOLINE_SIZE)
 			return describe_trampoline(out, size, &hooks[i], address);
 	}
-	return FALSE;
+	return describe_proc_code(address, out, size);
 }
 
 static void add_callback_sources(Text *report, lua_State *live, const Hook *hook)

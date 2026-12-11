@@ -13,6 +13,14 @@ static int l_capacity(lua_State *L)
 	return 1;
 }
 
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
+{
+	(void)reserved;
+	if (reason == DLL_PROCESS_ATTACH)
+		DisableThreadLibraryCalls(instance);
+	return TRUE;
+}
+
 __declspec(dllexport) int luaopen_memreader_plus(lua_State *L)
 {
 	start_use_generation();

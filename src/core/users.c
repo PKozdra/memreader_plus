@@ -22,7 +22,9 @@ static const char *const use_words[USE_KINDS][2] = {
 	{ "cave", "caves" }, { "hook", "hooks" }, { "link", "links" }, { "row", "rows" }
 };
 
-static const char *const own_names[] = { "memreader_plus", "!memreader_plus", "memreader.lua" };
+static const char *const own_names[] = {
+	"memreader_plus.lua", "!memreader_plus_boot.lua", "memreader_plus_context.lua", "memreader_plus_report.lua", "memreader.lua"
+};
 static const char *const own_folders[] = { "script/memreader_plus/", "script\\memreader_plus\\" };
 
 static User users[MAX_USERS];
@@ -36,8 +38,14 @@ static char pin_key;
 
 void start_use_generation(void)
 {
+	UINT64 bit;
+	int i;
+
 	generation++;
+	bit = 1ull << (generation % MAX_GENERATIONS);
 	generation_modes[generation % MAX_GENERATIONS][0] = '\0';
+	for (i = 0; i < user_count; i++)
+		users[i].generations &= ~bit;
 	last_function = NULL;
 	last_user = NO_USER;
 }
@@ -62,7 +70,7 @@ static BOOL is_own_script(const char *source)
 	int i;
 
 	for (i = 0; i < (int)(sizeof own_names / sizeof own_names[0]); i++) {
-		if (strncmp(name, own_names[i], strlen(own_names[i])) == 0)
+		if (strcmp(name, own_names[i]) == 0)
 			return TRUE;
 	}
 	for (i = 0; i < (int)(sizeof own_folders / sizeof own_folders[0]); i++) {
@@ -91,7 +99,7 @@ static int user_named(const char *source)
 static int user_of_frame(lua_Debug *frame)
 {
 	frame->short_src[LUA_IDSIZE - 1] = '\0';
-	if (strcmp(frame->what, "C") == 0 || is_own_script(frame->short_src))
+	if (strcmp(frame->what, "C") == 0 || strcmp(frame->what, "tail") == 0 || is_own_script(frame->short_src))
 		return NO_USER;
 	return user_named(frame->short_src);
 }
@@ -120,7 +128,7 @@ static int remember_function(lua_State *L, const void *function, lua_Debug *fram
 	pin_function(L);
 	if (!lua_getinfo(L, ">S", frame))
 		return NO_USER;
-	if (strcmp(frame->what, "C") == 0) {
+	if (strcmp(frame->what, "C") == 0 || strcmp(frame->what, "tail") == 0) {
 		last_function = NULL;
 		return user_up_the_stack(L);
 	}
@@ -212,10 +220,10 @@ void add_users(Text *report)
 	int i, count = user_count;
 
 	if (!count) {
-		add_text(report, "Mods using memreader Plus this session: none\n");
+		add_text(report, "Mods making writes, patches, hooks or calls through memreader Plus this session: none\n");
 		return;
 	}
-	add_text(report, "Mods using memreader Plus this session, by script:\n");
+	add_text(report, "Mods making writes, patches, hooks or calls through memreader Plus this session, by script:\n");
 	for (i = 0; i < count; i++)
 		add_user(report, &users[i]);
 	if (users_left_out)

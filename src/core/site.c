@@ -298,11 +298,13 @@ static BOOL is_unwind_version(BYTE header)
 static void mark_unwind_info(ModuleScan *scan, DWORD rva)
 {
 	DWORD image_size = scan->headers->OptionalHeader.SizeOfImage;
+	BYTE header[3];
 	DWORD end, word;
 
-	if ((rva & 3) || rva > image_size - UNWIND_HEADER_BYTES || !is_unwind_version(scan->base[rva]))
+	if ((rva & 3) || rva > image_size - UNWIND_HEADER_BYTES || !copy_memory(header, (INT_PTR)(scan->base + rva), sizeof header) ||
+		!is_unwind_version(header[0]))
 		return;
-	end = rva + UNWIND_HEADER_BYTES + 2u * scan->base[rva + 2];
+	end = rva + UNWIND_HEADER_BYTES + 2u * header[2];
 	for (word = rva; word < end && word < image_size; word += sizeof(DWORD))
 		scan->unwind_words[word / 32] |= (BYTE)(1u << (word / 4 % 8));
 }

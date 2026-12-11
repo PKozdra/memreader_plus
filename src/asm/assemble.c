@@ -44,14 +44,19 @@ void prepare_asm_tools(void)
 	tools_ready = TRUE;
 }
 
+static int tail_size(const Program *p)
+{
+	return p->standalone ? 0 : JUMP_BACK_SIZE;
+}
+
 static INT_PTR section_base(const Program *p, int section)
 {
-	return section == SECTION_CODE ? p->address : p->address + p->code_size + JUMP_BACK_SIZE;
+	return section == SECTION_CODE ? p->address : p->address + p->code_size + tail_size(p);
 }
 
 static int image_offset(const Program *p, const Line *line)
 {
-	return line->section == SECTION_CODE ? line->offset : p->code_size + JUMP_BACK_SIZE + line->offset;
+	return line->section == SECTION_CODE ? line->offset : p->code_size + tail_size(p) + line->offset;
 }
 
 static INT_PTR line_address(const Program *p, const Line *line)
@@ -559,9 +564,9 @@ static BOOL emit(Program *p)
 	place(p);
 	if (p->code_size == 0)
 		return asm_fail(p, 1, 1, "no instructions");
-	if (p->code_size + JUMP_BACK_SIZE + p->data_size > ASM_MAX_CAVE)
+	if (p->code_size + tail_size(p) + p->data_size > ASM_MAX_CAVE)
 		return asm_fail(p, 1, 1, "the cave is larger than %d bytes", ASM_MAX_CAVE);
-	p->total = p->data_size ? p->code_size + JUMP_BACK_SIZE + p->data_size : p->code_size;
+	p->total = p->data_size ? p->code_size + tail_size(p) + p->data_size : p->code_size;
 	memset(p->image, 0, sizeof p->image);
 	p->slot_count = 0;
 	for (i = 0; i < p->line_count; i++) {
@@ -665,7 +670,7 @@ void write_listing(const Program *p, Text *out)
 			if (p->lines[i].section == section && p->lines[i].size > 0)
 				add_line(p, out, &p->lines[i]);
 		}
-		if (section == SECTION_CODE)
+		if (section == SECTION_CODE && !p->standalone)
 			add_jump_line(p, out);
 	}
 }

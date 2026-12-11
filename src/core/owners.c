@@ -22,11 +22,12 @@ typedef struct {
 
 static const char *const kind_words[ROW_KIND_COUNT][2] = {
 	{ "link", "links" }, { "value", "values" }, { "cave", "caves" },
-	{ "patch", "patches" }, { "frame", "frames" }, { "relocation", "relocations" }, { "row", "rows" }
+	{ "patch", "patches" }, { "frame", "frames" }, { "relocation", "relocations" }, { "row", "rows" },
+	{ "mem block", "mem blocks" }, { "proc", "procs" }
 };
 
 static const char *const kind_names[ITEM_KIND_COUNT] = {
-	"site", "value", "cave", "patch", "frame", "relocate", "row", "prefix", "postfix", "around"
+	"site", "value", "cave", "patch", "frame", "relocate", "row", "mem", "proc", "prefix", "postfix", "around"
 };
 
 static const RowKind *row_handler;
@@ -459,7 +460,7 @@ static void add_owner_row(Text *report, int owner)
 		if (!count)
 			continue;
 		add_text(report, "%s%d %s", separator, count, kind_words[kind][count != 1]);
-		if (kind == ITEM_CAVE || kind == ITEM_PATCH)
+		if (kind == ITEM_CAVE || kind == ITEM_PATCH || kind == ITEM_PROC)
 			add_names(report, owner, kind);
 		separator = ", ";
 	}

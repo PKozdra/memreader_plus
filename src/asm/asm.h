@@ -89,6 +89,7 @@ typedef struct {
 	INT_PTR address;
 	INT_PTR site;
 	BOOL wildcards;
+	BOOL standalone;
 	int line_count;
 	int value_count;
 	int label_count;
@@ -120,4 +121,4 @@ int disassemble_one(INT_PTR address, Text *out);
 CaveLine *make_line_map(const Program *p);
 BOOL format_instruction(const BYTE *code, size_t size, ULONG_PTR address, char *out, size_t room);
 BOOL is_branch(ZydisMnemonic mnemonic);
-const char *assemble_cave(lua_State *L, int spec, INT_PTR site, INT_PTR address, BYTE *out, size_t room, AssembledCave *result);
+const char *assemble_cave(lua_State *L, int spec, INT_PTR site, INT_PTR address, BYTE *out, size_t room, BOOL standalone, AssembledCave *result);

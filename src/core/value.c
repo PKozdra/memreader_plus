@@ -4,6 +4,7 @@
 #include "common.h"
 
 enum Operation { ADD, SUBTRACT, MULTIPLY, DIVIDE };
+enum BitOp { BIT_AND, BIT_OR, BIT_XOR };
 enum Comparison { GREATER, LESS, EQUAL };
 enum { MAX_TABLE_SIZE_HINT = 1 << 20, INTEGER_STRING_WIDTH = sizeof(INT32) };
 
@@ -295,6 +296,86 @@ static int l_sub(lua_State *L)  { return arithmetic(L, SUBTRACT); }
 static int l_mult(lua_State *L) { return arithmetic(L, MULTIPLY); }
 static int l_div(lua_State *L)  { return arithmetic(L, DIVIDE); }
 
+static UINT64 raw_bits(const TypedValue *value)
+{
+	switch (value->type) {
+	case VALUE_UINT8:   return value->uint8;
+	case VALUE_INT8:    return (UINT8)value->int8;
+	case VALUE_UINT16:  return value->uint16;
+	case VALUE_INT16:   return (UINT16)value->int16;
+	case VALUE_UINT32:  return value->uint32;
+	case VALUE_INT32:   return (UINT32)value->int32;
+	case VALUE_POINTER: return (UINT64)(ULONG_PTR)value->pointer;
+	default:            return value->uint64;
+	}
+}
+
+static BOOL bit_operand(lua_State *L, int index, int *type, UINT64 *bits)
+{
+	TypedValue *value = to_value(L, index);
+	INT64 integer;
+
+	if (value) {
+		*type = value->type;
+		*bits = raw_bits(value);
+		return TRUE;
+	}
+	if (to_integer(L, index, sizeof(UINT64), &integer)) {
+		*type = VALUE_UINT64;
+		*bits = (UINT64)integer;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static int bitwise_binary(lua_State *L, int op)
+{
+	int left_type, right_type;
+	UINT64 left, right, result;
+
+	if (!bit_operand(L, 1, &left_type, &left) || !bit_operand(L, 2, &right_type, &right))
+		return luaL_error(L, "attempt to perform bitwise operation on %s and %s", luaL_typename(L, 1), luaL_typename(L, 2));
+	if (op == BIT_AND)
+		result = left & right;
+	else if (op == BIT_OR)
+		result = left | right;
+	else
+		result = left ^ right;
+	push_value(L, left_type, (INT64)result);
+	return 1;
+}
+
+static int l_band(lua_State *L) { return bitwise_binary(L, BIT_AND); }
+static int l_bor(lua_State *L)  { return bitwise_binary(L, BIT_OR); }
+static int l_bxor(lua_State *L) { return bitwise_binary(L, BIT_XOR); }
+
+static int l_bnot(lua_State *L)
+{
+	int type;
+	UINT64 bits;
+
+	if (!bit_operand(L, 1, &type, &bits))
+		return luaL_error(L, "attempt to perform bitwise not on %s", luaL_typename(L, 1));
+	push_value(L, type, (INT64)(~bits));
+	return 1;
+}
+
+static int bit_shift(lua_State *L, BOOL right)
+{
+	int type;
+	UINT64 bits;
+	int amount;
+
+	if (!bit_operand(L, 1, &type, &bits))
+		return luaL_error(L, "attempt to perform bit shift on %s", luaL_typename(L, 1));
+	amount = (int)whole_argument(L, 2, 0, 63, "shift");
+	push_value(L, type, (INT64)(right ? (bits >> amount) : (bits << amount)));
+	return 1;
+}
+
+static int l_lshift(lua_State *L) { return bit_shift(L, FALSE); }
+static int l_rshift(lua_State *L) { return bit_shift(L, TRUE); }
+
 static int comparison_error(lua_State *L, int comparison)
 {
 	return luaL_error(L, "attempt to perform %s operation on %s and %s",
@@ -443,6 +524,12 @@ const luaL_Reg value_functions[] = {
 	{ "sub", l_sub },
 	{ "mult", l_mult },
 	{ "div", l_div },
+	{ "band", l_band },
+	{ "bor", l_bor },
+	{ "bxor", l_bxor },
+	{ "bnot", l_bnot },
+	{ "lshift", l_lshift },
+	{ "rshift", l_rshift },
 	{ "gt", l_gt },
 	{ "lt", l_lt },
 	{ "eq", l_eq },

@@ -143,6 +143,18 @@ local function cave_text_problem(entry, spec)
 	return nil
 end
 
+local function bad_when_list(when)
+	local count = #when
+	if count < 1 or count > 2 then return true end
+	for i = 1, count do
+		if type(when[i]) ~= 'table' then return true end
+	end
+	for key in pairs(when) do
+		if type(key) ~= 'number' or key < 1 or key > count or key ~= math.floor(key) then return true end
+	end
+	return false
+end
+
 local function shape_problem(entry, by_name)
 	if type(entry) ~= 'table' then return 'not a table' end
 	if type(entry.name) ~= 'string' or entry.name == '' then return 'no name' end
@@ -150,7 +162,10 @@ local function shape_problem(entry, by_name)
 	if type(entry.feature) ~= 'string' or entry.feature == '' then return 'no feature' end
 	if not KINDS[entry.kind] then return 'unknown kind' end
 	local function bad_when(spec)
-		return type(spec) == 'table' and spec.when ~= nil and (not WHEN_KINDS[entry.kind] or type(spec.when) ~= 'table')
+		if type(spec) ~= 'table' or spec.when == nil then return false end
+		if not WHEN_KINDS[entry.kind] or type(spec.when) ~= 'table' then return true end
+		if spec.when[1] ~= nil then return bad_when_list(spec.when) end
+		return false
 	end
 	if bad_when(entry) then return 'bad when' end
 	if (entry.pattern == nil) == (entry.variants == nil) then return 'needs a pattern or variants, not both' end
@@ -570,26 +585,40 @@ local function inert_until_agreed(self, rec, body)
 	end
 end
 
-local function link_when(rec, set)
-	if not rec.spec.when then return nil end
+local function copy_condition(spec, set)
 	local when = {}
-	for key, value in pairs(rec.spec.when) do
+	for key, value in pairs(spec) do
 		when[key] = value
 	end
 	when.set = set
 	return when
 end
 
-local function attach_link(self, rec, fn, set)
+local function is_when_list(spec)
+	return type(spec) == 'table' and spec[1] ~= nil
+end
+
+local function link_when(rec, set, sets)
+	local spec = rec.spec.when
+	if not spec then return nil end
+	if not is_when_list(spec) then return copy_condition(spec, set) end
+	local list = {}
+	for index, cond in ipairs(spec) do
+		list[index] = copy_condition(cond, sets[index])
+	end
+	return list
+end
+
+local function attach_link(self, rec, fn, when)
 	local handle = self.handle
 	local body = inert_until_agreed(self, rec, fn)
 	if rec.kind == 'site' then return handle:site(rec.name, rec.target, body, rec.spec.priority) end
-	return handle[LINK_METHODS[rec.kind]](handle, rec.target, rec.spec.signature, rec.name, body, rec.spec.priority, link_when(rec, set))
+	return handle[LINK_METHODS[rec.kind]](handle, rec.target, rec.spec.signature, rec.name, body, rec.spec.priority, when)
 end
 
 local function given_parts(given)
-	if type(given) == 'table' then return given.fn, given.set end
-	return given, nil
+	if type(given) == 'table' then return given.fn, given.set, given.sets end
+	return given, nil, nil
 end
 
 local function attach_problem(self, rec)
@@ -602,17 +631,33 @@ local function attach_problem(self, rec)
 	return nil
 end
 
+local function when_sets_problem(spec, set, sets)
+	if not spec then
+		if set ~= nil or sets ~= nil then return 'set given but the entry has no when' end
+		return nil
+	end
+	if not is_when_list(spec) then
+		if sets ~= nil then return 'use set for a single-condition when' end
+		return set == nil and 'no set for when' or nil
+	end
+	if set ~= nil then return 'use sets for a multi-condition when' end
+	if type(sets) ~= 'table' or #sets ~= #spec then return 'no sets for when' end
+	for i = 1, #spec do
+		if type(sets[i]) ~= 'userdata' then return 'no sets for when' end
+	end
+	return nil
+end
+
 local function plan_attach(self, rec, given)
 	if rec.installed then return NOTHING end
-	local body, set = given_parts(given)
+	local body, set, sets = given_parts(given)
 	if type(body) ~= 'function' then return nil, 'no callback' end
-	if rec.spec.when and set == nil then return nil, 'no set for when' end
-	if set ~= nil and not rec.spec.when then return nil, 'set given but the entry has no when' end
-	local problem = attach_problem(self, rec)
+	local problem = when_sets_problem(rec.spec.when, set, sets) or attach_problem(self, rec)
 	if problem then return nil, problem end
+	local when = link_when(rec, set, sets)
 	return {
 		attach = function()
-			return attach_link(self, rec, body, set)
+			return attach_link(self, rec, body, when)
 		end,
 	}
 end
@@ -1057,9 +1102,14 @@ function sites.attach()
 	plus.supports = plus.supports or {}
 	plus.supports.links_without_expect = true
 	plus.supports.link_when = true
+	plus.supports.link_when_and = true
 	plus.supports.rows = true
 	plus.supports.capacity = true
 	plus.supports.cave_asm = true
+	plus.supports.far_caves = true
+	plus.supports.mem = true
+	plus.supports.proc = true
+	plus.supports.call_locked = true
 end
 
 sites.parse_hex = parse_hex

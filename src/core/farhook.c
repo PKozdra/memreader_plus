@@ -140,7 +140,7 @@ int install_far_hook(INT_PTR target, void *detour, void **original, FinishHook f
 		return MH_ERROR_UNSUPPORTED_FUNCTION;
 	if (!padding_reaches(target))
 		return MH_ERROR_MEMORY_ALLOC;
-	far_buffer = VirtualAlloc(NULL, FAR_BUFFER_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	far_buffer = VirtualAlloc(NULL, FAR_BUFFER_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 	if (!far_buffer)
 		return MH_ERROR_MEMORY_ALLOC;
 	ct.pTarget = (LPVOID)target;
@@ -162,16 +162,20 @@ int install_far_hook(INT_PTR target, void *detour, void **original, FinishHook f
 		finish(context, far_buffer);
 	distance = (INT32)((INT_PTR)hop - (target + SITE_JUMP));
 	memcpy(site_jump + 1, &distance, sizeof distance);
-	if (freeze_threads(&job, &busy) != FREEZE_OK)
+	if (freeze_threads(&job, &busy) != FREEZE_OK) {
+		VirtualFree(far_buffer, 0, MEM_RELEASE);
 		return FAR_HOOK_NO_FREEZE;
+	}
 	jump = absolute_jump((UINT64)ct.pRelay);
 	if (!patch_memory((INT_PTR)hop, (const char *)&jump, sizeof jump)) {
 		thaw_threads();
+		VirtualFree(far_buffer, 0, MEM_RELEASE);
 		return MH_ERROR_MEMORY_PROTECT;
 	}
 	padding_next = hop + HOP_SIZE;
 	if (!patch_memory(target, (const char *)site_jump, sizeof site_jump)) {
 		thaw_threads();
+		VirtualFree(far_buffer, 0, MEM_RELEASE);
 		return MH_ERROR_MEMORY_PROTECT;
 	}
 	thaw_threads();

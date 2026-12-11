@@ -3619,6 +3619,7 @@ elseif
 	or SCENARIO == 'fault_report_in_site'
 	or SCENARIO == 'fault_report_in_cave'
 	or SCENARIO == 'fault_report_in_asm_cave'
+	or SCENARIO == 'fault_report_in_proc'
 	or SCENARIO == 'fault_report_in_cave_data'
 	or SCENARIO == 'fault_report_in_cave_return'
 	or SCENARIO == 'fault_report_in_link'
@@ -3696,6 +3697,16 @@ then
 			check(cave ~= nil, 'the asm cave installs: ' .. tostring(why))
 			test_run(target, 1, 2)
 		end
+		local function crash_in_proc()
+			local proc, why = mr.patcher('crash_owner'):proc('crash_proc', {
+				asm = 'xor eax, eax\n\n; fault inside standalone proc\nmov ecx, dword ptr [rax + 0x10]\nret',
+				echo = false,
+			})
+			check(proc ~= nil, 'the proc installs: ' .. tostring(why))
+			local cell = mr.alloc(8)
+			mr.write(cell, 0, proc)
+			test_run(mr.read(cell, 0, 8), 0, 0)
+		end
 		local function crash_in_link()
 			local single = mr.pointer(test_function('hook_single'))
 			local pad = mr.patcher('pad_owner')
@@ -3728,6 +3739,8 @@ then
 				crash_in_cave()
 			elseif SCENARIO == 'fault_report_in_asm_cave' then
 				crash_in_asm_cave('crash_asm', 'xor eax, eax\n\n; the next line reads through rax\nmov ecx, dword ptr [rax + 0x10]', 'cave_target')
+			elseif SCENARIO == 'fault_report_in_proc' then
+				crash_in_proc()
 			elseif SCENARIO == 'fault_report_in_cave_data' then
 				crash_in_asm_cave('crash_data', 'lea rcx, [rip + table]\nxor eax, eax\nmov edx, dword ptr [rax + 0x10]\n.data\ntable: dd 7', 'cave_target')
 			elseif SCENARIO == 'fault_report_in_cave_return' then
@@ -3821,8 +3834,11 @@ elseif SCENARIO == 'plus_users' then
 	local writer = script('script/battle/mod/example_writer.lua', 'for i = 1, 3 do mr.write(data, 0, mr.uint32(i)) end\nmr.read_uint32(data, 0)')
 	local reader = script('script/campaign/mod/example_reader.lua', 'for _ = 1, 5 do mr.read_uint32(data, 0) end')
 	local own = script('script/_lib/mod/memreader_plus_context.lua', 'mr.write(data, 0, mr.uint32(0))')
+	local third_party = script('script/campaign/mod/memreader_plus_helper.lua', 'mr.write(data, 0, mr.uint32(9))')
+	local old_only = script('script/battle/mod/early_only.lua', 'mr.write(data, 0, mr.uint32(4))')
 	mr.set_crash_context('mode', 'battle')
 	writer(mr, data)
+	old_only(mr, data)
 	local open = package.loadlib('.\\twwh3-memreader_plus.dll', 'luaopen_memreader_plus')
 	check(open ~= nil, 'the test opens Plus again, as a new mode would')
 	local campaign = open()
@@ -3830,6 +3846,12 @@ elseif SCENARIO == 'plus_users' then
 	reader(campaign, data)
 	writer(campaign, data)
 	own(campaign, data)
+	third_party(campaign, data)
+	-- cycle 63 mode loads so generation 1 wraps out of the 64-bit mask while generation 2 stays live
+	for _ = 1, 63 do
+		open()
+		mr.set_crash_context('mode', 'wrapped')
+	end
 	check(pcall(campaign.write, data, 0, campaign.uint32(7)), 'a write straight from pcall works')
 	local name = mr.write_runtime_report()
 	local file = io.open(name, 'rb')
@@ -3838,13 +3860,24 @@ elseif SCENARIO == 'plus_users' then
 	local function shows(part)
 		return text:find(part, 1, true) ~= nil
 	end
-	check(shows('Mods using memreader Plus this session, by script:'), 'the report lists the scripts that used Plus')
+	check(shows('Mods making writes, patches, hooks or calls through memreader Plus this session, by script:'), 'the report lists the scripts that used Plus')
 	check(
-		shows('  example_writer (script/battle/mod/example_writer.lua, battle, campaign): 6 writes\n'),
-		'a script used in battle and then in campaign is listed with both modes and its counts'
+		shows('  example_writer (script/battle/mod/example_writer.lua, campaign): 6 writes\n'),
+		'a script whose battle generation wrapped out only shows still-live modes and keeps its total count'
+	)
+	check(
+		shows('  early_only (script/battle/mod/early_only.lua, ): 1 write\n'),
+		'wrapping 64 generations clears stale mode bits instead of attributing an old script to wrapped'
+	)
+	check(
+		shows('  memreader_plus_helper (script/campaign/mod/memreader_plus_helper.lua, campaign): 1 write\n'),
+		'a third-party script starting with memreader_plus is not hidden'
 	)
 	check(not shows('example_reader'), 'a script that only reads is not listed')
 	check(text:find('  offline %(.-offline%.lua, [%a, ]+%):[^\n]* writes?') ~= nil, 'a write through pcall counts for the script that called pcall')
+	local users_pos = text:find('Mods making writes, patches, hooks or calls through memreader Plus this session, by script:', 1, true)
+	local changes_pos = text:find('Recent memory writes by mods, newest first:', 1, true)
+	check(users_pos ~= nil and changes_pos ~= nil and users_pos > changes_pos, 'the users section sits after recent memory writes')
 	local users = text:match('by script:\n(.-)\n%S') or ''
 	check(users ~= '' and not users:find('memreader_plus_context', 1, true), "Plus's own scripts are not listed")
 	if not shows('example_writer') then print(text) end
@@ -5314,9 +5347,85 @@ elseif SCENARIO == 'link_filter' then
 		)
 
 		local tiny = mr.pointer_set()
-		check(select(2, tiny:fill({ 5 })) == 'value 1 is not a pointer, int64 or uint64', 'a Lua number is not a value')
-		check(select(2, tiny:fill({ f1, mr.uint32(5) })) == 'value 2 is not a pointer, int64 or uint64', 'a uint32 is not either')
-		check(select(2, tiny:fill({ f1, 'text' })) == 'value 2 is not a pointer, int64 or uint64', 'and a string is not')
+		local BAD_VAL = 'value %d is not a pointer, int32, uint32, int64, uint64 or whole number 1..16777215'
+		check(
+			tiny:fill({ 5, 16777215, mr.uint32(8), mr.int32(-1), f1 }) == true and tiny:count() == 5,
+			'fill accepts whole numbers 1..16777215, int32 and uint32 values'
+		)
+		check(select(2, tiny:fill({ 0 })) == BAD_VAL:format(1), '0 is refused as a plain number key')
+		check(select(2, tiny:fill({ -1 })) == BAD_VAL:format(1), 'negative numbers are refused')
+		check(select(2, tiny:fill({ 0.5 })) == BAD_VAL:format(1), 'fractions are refused')
+		check(select(2, tiny:fill({ 16777216 })) == BAD_VAL:format(1), 'numbers above 16777215 are refused')
+		check(select(2, tiny:fill({ f1, 'text' })) == BAD_VAL:format(2), 'and a string is refused')
+
+		local and_p = mr.patcher('filter_and')
+		local factions_set, types_set = mr.pointer_set(), mr.pointer_set()
+		check(factions_set:fill({ f1 }) == true and types_set:fill({ 8 }) == true, 'both sets fill')
+		local s_both = mr.alloc(32)
+		mr.write(s_both, 0, mr.uint32(8))
+		mr.write(s_both, 4, mr.uint32(0xDEADBEEF))
+		mr.write(s_both, 0x10, f1)
+		local s_wrong_type = mr.alloc(32)
+		mr.write(s_wrong_type, 0, mr.uint32(3))
+		mr.write(s_wrong_type, 4, mr.uint32(0x11223344))
+		mr.write(s_wrong_type, 0x10, f1)
+		local s_wrong_fac = mr.alloc(32)
+		mr.write(s_wrong_fac, 0, mr.uint32(8))
+		mr.write(s_wrong_fac, 4, mr.uint32(0x55667788))
+		mr.write(s_wrong_fac, 0x10, f2)
+		local and_hits = 0
+		check(and_p:around(
+			target,
+			SIGNATURE,
+			'both',
+			function(game)
+				and_hits = and_hits + 1
+				return game()
+			end,
+			nil,
+			{
+				{ arg = 2, reads = { 0x10 }, set = factions_set },
+				{ arg = 2, reads = { 0 }, size = 4, set = types_set },
+			}
+		) == true, 'two ANDed when conditions with size = 4 install')
+		check(call_with(s_both) == EXPECTED and and_hits == 1, 'matches when both pass even with garbage in upper 32 bits of u32 field')
+		check(call_with(s_wrong_type) == EXPECTED and and_hits == 1, 'filtered when u32 condition fails')
+		check(call_with(s_wrong_fac) == EXPECTED and and_hits == 1, 'filtered when pointer condition fails')
+		local and_row = and_p:info('both')
+		check(
+			and_row.calls == 1
+				and and_row.filtered == 2
+				and type(and_row.when) == 'table'
+				and #and_row.when == 2
+				and and_row.when[1].arg == 2
+				and and_row.when[2].size == 4
+				and and_row.when[2].members == 1,
+			'p:info reports both conditions and size = 4'
+		)
+		check(
+			select(2, and_p:around(target, SIGNATURE, 'bad_size', pass_through, nil, { arg = 2, reads = { 0 }, size = 2, set = types_set }))
+				== 'when.size must be 4 or 8',
+			'size 2 is refused'
+		)
+		check(select(
+			2,
+			and_p:around(target, SIGNATURE, 'too_many', pass_through, nil, {
+				{ arg = 2, set = factions_set },
+				{ arg = 2, set = factions_set },
+				{ arg = 2, set = factions_set },
+			})
+		) == 'when takes at most 2 conditions', 'three conditions are refused')
+		local arg_hits = 0
+		local arg_set = mr.pointer_set()
+		check(arg_set:fill({ 3 }) == true, 'direct int32 arg set fills')
+		check(and_p:around(target, SIGNATURE, 'direct_u32', function(game)
+			arg_hits = arg_hits + 1
+			return game()
+		end, nil, { arg = 4, size = 4, set = arg_set }) == true, 'size = 4 without reads accepts an int32 argument')
+		check(call_with(s_both) == EXPECTED and arg_hits == 1, 'direct int32 argument passes when in set')
+		check(arg_set:fill({ 9 }) == true and call_with(s_both) == EXPECTED and arg_hits == 1, 'and filters when not in set')
+		and_p:remove_all()
+		check(mr.supports and mr.supports.link_when_and == true, 'supports.link_when_and is set')
 		check(
 			not pcall(tiny.fill, tiny, 5) and not pcall(tiny.fill, tiny, false) and not pcall(tiny.fill, tiny),
 			'fill of something else than a list or true raises'
@@ -5334,7 +5443,7 @@ elseif SCENARIO == 'link_filter' then
 		local ok, why = tiny:fill(big)
 		check(ok == nil and why == 'at most 262144 values', 'more than 262144 values are refused: ' .. tostring(why))
 		big = nil
-		ok, why = tiny:fill({ f2, mr.uint32(1) })
+		ok, why = tiny:fill({ f2, 'bad' })
 		check(ok == nil and q:info('probe').when.members == 1, 'a refusal leaves the set as it was')
 		check(call_with(s1) == EXPECTED and q:info('probe').calls == probe_before + 2, 'and f1 is still in')
 		check(call_with(s2) == EXPECTED and q:info('probe').calls == probe_before + 2, 'and f2 is not')
@@ -9065,10 +9174,22 @@ one: dd 1.0
 	local near_site = address('asm_site_c_here')
 	before = blocks()
 	check(test_force_far_hooks(true, mr.hop_slots), 'near memory is made unreachable')
-	local far, far_why = p:cave('far_try', near_site, { asm = 'nop' })
+	local far_rel, far_rel_why = p:cave('far_rel_try', near_site, { asm = 'call {target}', values = { target = address('asm_double') }, echo = false })
+	check(
+		far_rel == nil
+			and type(far_rel_why) == 'string'
+			and far_rel_why:find("out of rel32 reach of the cave (no free memory near the game's code, so the cave fell back to far memory)", 1, true)
+				~= nil,
+		'a far-fallback cave with an external rel32 call fails clearly: ' .. tostring(far_rel_why)
+	)
+	check(mr.hook_info(near_site) == nil, 'and leaves no hook installed')
+	local far_site_fn = address('many_site_0')
+	local far_base = mr.tonumber(mr.call(far_site_fn, 'int32(int32)', 10))
+	local far_pic, far_pic_why = p:cave('far_pic_ok', mr.add(far_site_fn, 3), { asm = 'add eax, dword ptr [rip + bonus]\n.data\nbonus: dd 5', echo = false })
 	test_force_far_hooks(false, mr.hop_slots)
-	check(far == nil and far_why == "no free memory near the game's code for the cave", 'without near memory the asm cave is refused: ' .. tostring(far_why))
-	check(mr.hook_info(near_site) == nil and blocks() == before, 'and nothing is installed or left allocated')
+	check(far_pic ~= nil, 'a PIC asm cave with local .data succeeds in far memory: ' .. tostring(far_pic_why))
+	check(mr.tonumber(mr.call(far_site_fn, 'int32(int32)', 10)) == far_base + 5, 'and runs from far memory')
+	before = blocks()
 
 	local site_bytes = mr.read(near_site, 0, 5)
 	local function listed(name)
@@ -9678,37 +9799,48 @@ elseif SCENARIO == 'cave_near' then
 	check(granule_count == 4 and page_count == 64 and blocks() == before, ('64 caves: %d blocks, %d pages'):format(granule_count, page_count))
 	check(cave_pages() == '64/64/1024', 'capacity shows all 64 reserved pages used: ' .. cave_pages())
 
+	local c_before = mr.tonumber(mr.call(address('asm_site_c'), 'int32(int32)', 10))
+	local f_before = mr.tonumber(mr.call(address('asm_site_f'), 'int32(int32)', 10))
 	local blocks_filled = blocks()
 	local walk_start = queries()
 	local started = mr.ticks()
-	local refused, refused_why = p:cave('after_fill', fill_site, CAVE)
+	local far_cave, far_why = p:cave('after_fill', fill_site, CAVE)
 	local spent = mr.elapsed_us(started)
 	local walked = queries() - walk_start
 	print(('  near search with the range filled (%d granules reserved): %d queries, %.0f us'):format(filled, walked, spent))
-	check(refused == nil and refused_why == NO_MEMORY, 'with no free memory in reach the cave is refused: ' .. tostring(refused_why))
+	check(far_cave ~= nil, 'with near memory full a PIC asm cave falls back to far memory: ' .. tostring(far_why))
 	check(spent < 100000, ('and answers within 100 ms: %.0f us'):format(spent))
-	check(mr.hook_info(fill_site) == nil and blocks() == blocks_filled, 'nothing is installed or reserved')
+	check(blocks() == blocks_filled + 1 and cave_pages() == '65/80/1024', 'and reserves one shared 64 KB far block: ' .. cave_pages())
+	check(test_protection(raw(far_cave)) == PAGE_EXECUTE_READ, 'far cave page is execute-read')
+	check(mr.tonumber(mr.call(address('asm_site_c'), 'int32(int32)', 10)) == c_before + 1, 'and the far cave runs')
+
 	walk_start = queries()
 	started = mr.ticks()
-	local again, again_why = p:cave('after_fill', fill_site, CAVE)
+	local second_site = address('asm_site_f_here')
+	local far_cave2, far_why2 = p:cave('after_fill_2', second_site, CAVE)
 	local again_spent = mr.elapsed_us(started)
 	local again_walked = queries() - walk_start
-	print(('  the same cave again: %d queries, %.0f us'):format(again_walked, again_spent))
-	check(again == nil and again_why == NO_MEMORY, 'a retry gets the same answer: ' .. tostring(again_why))
-	check(again_walked <= reuse_queries, ('without searching again: %d queries'):format(again_walked))
-	check(walked - again_walked <= 1024, ('the search stops after at most 1024 queries: %d'):format(walked - again_walked))
-	test_unfill_near()
-	walk_start = queries()
-	local later, later_why = p:cave('later', address('asm_site_f_here'), CAVE)
+	print(('  second far cave in same region: %d queries, %.0f us'):format(again_walked, again_spent))
+	check(far_cave2 ~= nil, 'a second PIC cave succeeds from the shared far block: ' .. tostring(far_why2))
+	check(granule(far_cave2) == granule(far_cave) and page(far_cave2) ~= page(far_cave), 'sharing the far 64 KB block on its own 4 KB page')
+	check(blocks() == blocks_filled + 1 and cave_pages() == '66/80/1024', 'no second far block reserved: ' .. cave_pages())
+	check(again_walked <= reuse_queries, ('without searching near memory again: %d queries'):format(again_walked))
+	check(walked - again_walked <= 1024, ('the first near search stopped after at most 1024 queries: %d'):format(walked - again_walked))
+	check(mr.tonumber(mr.call(address('asm_site_f'), 'int32(int32)', 10)) == f_before + 1, 'and the second far cave runs')
+
+	local rel_fail, rel_why =
+		p:cave('far_rel_fail', address('asm_site_g_here'), { asm = 'call {target}', values = { target = address('asm_double') }, echo = false })
 	check(
-		later == nil and later_why == NO_MEMORY and queries() - walk_start <= reuse_queries,
-		'after the memory is free again a cave near the same code still answers at once for this session: ' .. tostring(later_why)
+		rel_fail == nil and type(rel_why) == 'string' and rel_why:find('fell back to far memory', 1, true) ~= nil,
+		'a rel32 external call fails clearly on far fallback: ' .. tostring(rel_why)
 	)
+	check(cave_pages() == '66/80/1024', 'and gives back its far page on refusal: ' .. cave_pages())
+	test_unfill_near()
 	local all_run = true
 	for i = 0, 63 do
 		all_run = all_run and run(i) == i + 1002
 	end
-	check(all_run, 'the 64 caves still run')
+	check(all_run, 'the 64 near caves still run')
 elseif SCENARIO == 'cave_near_image_size' then
 	local NEAR_REACH = 0x70000000
 	local old_size = test_image_size(NEAR_REACH)
@@ -9792,6 +9924,166 @@ elseif SCENARIO == 'locale_guard_big' then
 	check(guard.repair(dot) == dot, 'a table saved with decimal points is returned unchanged')
 	local comma = saved_table('0,75')
 	check(wrong_rows(guard.repair(comma)) == 0, 'a table saved with decimal commas past 16777216 characters loads exact')
+elseif SCENARIO == 'core_primitives' then
+	run_mod(OURS)
+	local mr = _G.memreader_plus
+	local p = mr.patcher('prim_mod')
+	local PAGE_EXECUTE_READ = 0x20
+	local cell = mr.alloc(8)
+	local function raw(pointer)
+		mr.write(cell, 0, pointer)
+		return mr.read(cell, 0, 8)
+	end
+	if PASS == 1 then
+		for _, flag in ipairs({ 'link_when_and', 'far_caves', 'mem', 'proc', 'call_locked' }) do
+			check(mr.supports and mr.supports[flag] == true, 'supports.' .. flag .. ' is true')
+		end
+
+		local bid = mr.build_id()
+		check(
+			type(bid) == 'table'
+				and type(bid.id) == 'string'
+				and bid.id:match('^%x%x%x%x%x%x%x%x_%x+$') ~= nil
+				and mr.type(bid.timestamp) == 'uint32'
+				and mr.type(bid.image_size) == 'uint32'
+				and mr.gt(bid.image_size, 0),
+			'build_id returns exact PE timestamp, image_size and id: ' .. tostring(bid and bid.id)
+		)
+
+		local init_cs = mr.module_export('kernel32.dll', 'InitializeCriticalSection')
+		local enter_cs = mr.module_export('kernel32.dll', 'EnterCriticalSection')
+		local leave_cs = mr.module_export('kernel32.dll', 'LeaveCriticalSection')
+		local init_srw = mr.module_export('kernel32.dll', 'InitializeSRWLock')
+		check(init_cs ~= nil and enter_cs ~= nil and leave_cs ~= nil and init_srw ~= nil, 'module_export resolves kernel32 sync functions')
+		check(mr.module_export('no_such_dll_12345.dll', 'Foo') == nil, 'unknown module returns nil without loading')
+		check(mr.module_export('kernel32.dll', 'NoSuchExport12345') == nil, 'unknown export returns nil')
+
+		local faults_before = test_access_faults()
+		local reserved = mr.pointer(test_reserved())
+		check(mr.is_readable(cell, 8) == true and mr.is_readable(mr.base, 64) == true, 'is_readable is true for live data and image')
+		check(mr.is_readable(nil, 1) == false and mr.is_readable(reserved, 1) == false, 'is_readable is false for NULL and reserved uncommitted pages')
+		check(test_access_faults() == faults_before, 'is_readable causes zero access violations')
+
+		local hi = mr.uint64('\190\186\254\202\239\190\173\222')
+		local mask = mr.uint64('\255\255\0\0\0\0\0\0')
+		check(mr.eq(mr.band(hi, mask), mr.uint64(0xBABE)), 'band masks 64-bit values')
+		check(mr.eq(mr.bor(mr.uint64(0x10000), 1), mr.uint64(0x10001)), 'bor sets alignment flag bit')
+		check(mr.eq(mr.bxor(mr.uint32(0xFF00), 0x0FF0), mr.uint32(0xF0F0)), 'bxor preserves left type')
+		check(mr.eq(mr.bnot(mr.uint8(0x0F)), mr.uint8(0xF0)), 'bnot narrows to left type')
+		check(mr.eq(mr.lshift(mr.uint64(1), 40), mr.uint64('\0\0\0\0\0\1\0\0')), 'lshift works past 32 bits')
+		check(mr.eq(mr.rshift(mr.uint32(0x80000000), 1), mr.uint32(0x40000000)), 'rshift is logical on uint32')
+		check(mr.eq(mr.rshift(mr.int32(-1), 1), mr.int32('\255\255\255\127')), 'rshift is logical on int32')
+		check(not pcall(mr.lshift, mr.uint64(1), 64) and not pcall(mr.rshift, mr.uint64(1), -1), 'out-of-range shifts raise')
+
+		local big_size = mr.mult(mr.uint64(32), 1048576)
+		local big, big_why = mr.virtual_alloc(big_size)
+		check(big ~= nil and mr.is_readable(big, 65536), 'virtual_alloc allocates 32 MiB readable memory: ' .. tostring(big_why))
+		check(mr.read_uint64(big, 0) == mr.uint64(0) or mr.eq(mr.read_uint64(big, 0), 0), 'virtual_alloc memory starts zeroed')
+		mr.write(big, 0, mr.uint64(0x123456))
+		mr.write(big, 16 * 1024 * 1024, mr.uint32(42))
+		check(mr.tonumber(mr.read_uint32(big, 16 * 1024 * 1024)) == 42, 'can read/write across 16 MiB offset')
+		check(select(1, mr.virtual_free(cell)) == nil and select(1, mr.virtual_free(mr.base)) == nil, 'virtual_free refuses pointers not from virtual_alloc')
+		check(mr.virtual_free(big) == true, 'virtual_free releases the block')
+		check(mr.is_readable(big, 1) == false, 'released block is no longer readable')
+		check(select(1, mr.virtual_free(big)) == nil, 'double virtual_free is refused')
+
+		-- pool_state has CRITICAL_SECTION +0x00, SRWLOCK +0x30, total +0x38, area +0x40, count +0x48, magic +0x50
+		local state_mem, mem_why = p:mem('pool_state', 4096)
+		check(state_mem ~= nil, 'p:mem allocates 4096 bytes: ' .. tostring(mem_why))
+		check(mr.eq(p:mem('pool_state', 4096), state_mem), 'repeat p:mem with same size returns the same pointer')
+		check(select(1, p:mem('pool_state', 8192)) == nil, 'repeat p:mem with different size is refused')
+		check(select(2, p:remove('pool_state')) == 'stays for the session', 'p:mem stays for the session')
+		local mem_info = p:info('pool_state')
+		check(mem_info and mem_info.kind == 'mem' and mem_info.size == 4096 and mem_info.state == 'stays', 'p:info describes p:mem')
+		mr.write(state_mem, 0x50, mr.uint64(0x77665544))
+
+		local cs_ptr = state_mem
+		local srw_ptr = mr.add(state_mem, 0x30)
+		mr.call(init_cs, 'void(pointer)', cs_ptr)
+		mr.call(init_srw, 'void(pointer)', srw_ptr)
+
+		local add_area_asm = [[
+mov rax, r8
+or rax, 1
+mov qword ptr [rdx], rax
+add qword ptr [rcx + 0x38], r8
+mov qword ptr [rcx + 0x40], rdx
+inc dword ptr [rcx + 0x48]
+mov rax, qword ptr [rcx + 0x38]
+add rax, qword ptr [rip + bias]
+ret
+.data
+bias: dq 7
+]]
+		local link_proc, proc_why = p:proc('add_area', { asm = add_area_asm, echo = false })
+		check(link_proc ~= nil, 'p:proc assembles standalone procedure with .data: ' .. tostring(proc_why))
+		check(test_protection(raw(link_proc)) == PAGE_EXECUTE_READ, 'p:proc page is strictly PAGE_EXECUTE_READ')
+		local proc_info = p:info('add_area')
+		check(
+			proc_info
+				and proc_info.kind == 'proc'
+				and proc_info.state == 'stays'
+				and type(proc_info.listing) == 'string'
+				and not proc_info.listing:find('jump back', 1, true),
+			'p:info describes p:proc without jump back'
+		)
+		check(mr.eq(p:proc('add_area', { asm = add_area_asm, echo = false }), link_proc), 'repeat p:proc with identical asm returns same pointer')
+		check(select(1, p:proc('add_area', { asm = 'xor eax, eax\nret', echo = false })) == nil, 'repeat p:proc with different asm is refused')
+
+		local area_bytes = mr.uint64(16 * 1024 * 1024)
+		local area = assert(mr.virtual_alloc(area_bytes))
+		local ret_total = mr.call_locked(cs_ptr, 'critical_section', link_proc, 'uint64(pointer, pointer, uint64)', state_mem, area, area_bytes)
+		check(mr.eq(ret_total, mr.add(area_bytes, 7)), 'call_locked(critical_section) runs p:proc and returns exact uint64')
+		check(mr.eq(mr.read_uint64(area, 0), mr.bor(area_bytes, 1)), 'area TLSF header bitflag written')
+		check(mr.eq(mr.read_uint64(state_mem, 0x38), area_bytes) and mr.tonumber(mr.read_uint32(state_mem, 0x48)) == 1, 'pool state updated')
+		check(mr.tonumber(mr.read_int32(cs_ptr, 8)) == -1, 'CRITICAL_SECTION LockCount is -1 (unlocked) after normal call')
+
+		local fault_proc = assert(p:proc('fault_null', { asm = 'mov eax, dword ptr [rcx]\nret', echo = false }))
+		local ok_cs, err_cs = pcall(mr.call_locked, cs_ptr, 'critical_section', fault_proc, 'int32(pointer)', nil)
+		check(not ok_cs and tostring(err_cs):find('access violation', 1, true) ~= nil, 'call_locked catches SEH fault inside CRITICAL_SECTION')
+		check(
+			mr.tonumber(mr.read_int32(cs_ptr, 8)) == -1 and mr.tonumber(mr.read_int32(cs_ptr, 12)) == 0,
+			'CRITICAL_SECTION is unlocked after fault (__finally)'
+		)
+
+		local ok_srw_ex, err_srw_ex = pcall(mr.call_locked, srw_ptr, 'srw_exclusive', fault_proc, 'int32(pointer)', nil)
+		check(not ok_srw_ex and tostring(err_srw_ex):find('access violation', 1, true) ~= nil, 'call_locked catches SEH fault inside srw_exclusive')
+		check(mr.eq(mr.read_uint64(srw_ptr, 0), 0), 'SRWLOCK is 0 (unlocked) after exclusive fault')
+
+		local ok_srw_sh, err_srw_sh = pcall(mr.call_locked, srw_ptr, 'srw_shared', fault_proc, 'int32(pointer)', nil)
+		check(not ok_srw_sh and tostring(err_srw_sh):find('access violation', 1, true) ~= nil, 'call_locked catches SEH fault inside srw_shared')
+		check(mr.eq(mr.read_uint64(srw_ptr, 0), 0), 'SRWLOCK is 0 (unlocked) after shared fault')
+
+		local ok_after = mr.call_locked(srw_ptr, 'srw_exclusive', link_proc, 'uint64(pointer, pointer, uint64)', state_mem, area, area_bytes)
+		check(mr.eq(ok_after, mr.add(mr.mult(area_bytes, 2), 7)) and mr.eq(mr.read_uint64(srw_ptr, 0), 0), 'locks remain usable after faults')
+
+		check(not pcall(mr.call_locked, nil, 'critical_section', link_proc, 'void()'), 'NULL lock is refused')
+		check(not pcall(mr.call_locked, mr.base, 'critical_section', link_proc, 'void()'), 'read-only lock is refused')
+		local ok_align, err_align = pcall(mr.call_locked, mr.add(cs_ptr, 1), 'critical_section', link_proc, 'void()')
+		check(not ok_align and tostring(err_align):find('pointer-aligned', 1, true) ~= nil, 'unaligned lock is refused: ' .. tostring(err_align))
+		check(not pcall(mr.call_locked, cs_ptr, 'mutex', link_proc, 'void()'), 'unknown lock kind is refused')
+		local ok_sig, err_sig = pcall(mr.call_locked, cs_ptr, 'critical_section', link_proc, 'badtype()')
+		check(not ok_sig and tostring(err_sig):find('#4', 1, true) ~= nil, 'bad signature in call_locked names argument #4: ' .. tostring(err_sig))
+		check(not pcall(mr.call_locked, cs_ptr, 'critical_section', cell, 'void()'), 'non-executable target is refused')
+
+		check(test_force_far_hooks(true, mr.hop_slots), 'near memory blocked for far proc test')
+		local far_proc, far_proc_why = p:proc('far_add', { asm = 'lea eax, [rcx + rdx]\nret', echo = false })
+		test_force_far_hooks(false, mr.hop_slots)
+		check(
+			far_proc ~= nil and mr.tonumber(mr.call(far_proc, 'int32(int32, int32)', 19, 23)) == 42,
+			'p:proc works from far memory: ' .. tostring(far_proc_why)
+		)
+
+		NEXT_PASS = failures == 0
+	else
+		local state_mem = p:mem('pool_state', 4096)
+		check(state_mem ~= nil and mr.eq(mr.read_uint64(state_mem, 0x50), mr.uint64(0x77665544)), 'p:mem survives mode switch with data intact')
+		local area = mr.read_pointer(state_mem, 0x40)
+		check(mr.is_readable(area, 64) and mr.tonumber(mr.read_uint32(state_mem, 0x48)) == 2, 'virtual_alloc area and counters survive mode switch')
+		check(mr.virtual_free(area) == true, 'virtual_alloc block allocated in mode 1 can be freed in mode 2')
+		local far_proc = p:proc('far_add', { asm = 'lea eax, [rcx + rdx]\nret', echo = false })
+		check(far_proc ~= nil and mr.tonumber(mr.call(far_proc, 'int32(int32, int32)', 30, 12)) == 42, 'p:proc survives mode switch and stays callable')
+	end
 else
 	error('unknown scenario ' .. tostring(SCENARIO))
 end

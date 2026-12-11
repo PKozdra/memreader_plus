@@ -5,7 +5,7 @@
 
 enum { CAVE_ROOM = 4096, NEAR_REACH = 0x70000000, MAX_PREPARED = 1024, HEADER_SIZE = 160 };
 enum { BLOCK_SIZE = 0x10000, BLOCK_PAGES = BLOCK_SIZE / CAVE_ROOM, FULL_BLOCK = (1 << BLOCK_PAGES) - 1, MAX_BLOCKS = 64 };
-enum { MAX_NEAR_QUERIES = 1024, MAX_FAILED = 64, REGION_SHIFT = 24, BLOCKS_AT_LOAD = 4 };
+enum { MAX_NEAR_QUERIES = 1024, MAX_FAILED = 64, REGION_SHIFT = 24, BLOCKS_AT_LOAD = 4, MAX_PROCS = 256 };
 
 typedef struct {
 	INT_PTR address;
@@ -30,11 +30,14 @@ typedef struct {
 typedef struct {
 	BYTE *base;
 	unsigned used;
-} NearBlock;
+	BOOL is_far;
+} CaveBlock;
 
 typedef struct {
 	INT_PTR site;
 	BOOL allocate;
+	BOOL is_far;
+	BOOL standalone;
 	BYTE *start;
 	BYTE *out;
 	size_t room;
@@ -42,11 +45,23 @@ typedef struct {
 	const char *why;
 } AssembleCall;
 
+typedef struct {
+	BYTE *start;
+	size_t code;
+	size_t total;
+	int owner;
+	char name[ITEM_NAME_SIZE];
+	char *listing;
+	CaveLine *volatile lines;
+} Proc;
+
 static CaveAssembler assembler;
 static PreparedCave prepared[MAX_PREPARED];
 static int prepared_count;
-static NearBlock near_blocks[MAX_BLOCKS];
+static CaveBlock blocks[MAX_BLOCKS];
 static int block_count;
+static Proc procs[MAX_PROCS];
+static volatile LONG proc_count;
 static ULONG_PTR failed_regions[MAX_FAILED];
 static int failed_count;
 static BOOL reserved_at_load;
@@ -99,14 +114,15 @@ static NearRange near_range(INT_PTR site)
 {
 	SYSTEM_INFO system;
 	NearRange range;
-	ULONG_PTR at = (ULONG_PTR)site;
+	ULONG_PTR at = (ULONG_PTR)site, min_addr, max_addr;
 
 	GetSystemInfo(&system);
 	range.granularity = system.dwAllocationGranularity;
+	min_addr = (ULONG_PTR)system.lpMinimumApplicationAddress;
+	max_addr = (ULONG_PTR)system.lpMaximumApplicationAddress;
 	range.low = at > NEAR_REACH ? at - NEAR_REACH : 0;
-	range.low = range.low < (ULONG_PTR)system.lpMinimumApplicationAddress ? (ULONG_PTR)system.lpMinimumApplicationAddress : range.low;
-	range.high = at + NEAR_REACH;
-	range.high = range.high > (ULONG_PTR)system.lpMaximumApplicationAddress ? (ULONG_PTR)system.lpMaximumApplicationAddress : range.high;
+	range.low = range.low < min_addr ? min_addr : range.low;
+	range.high = at <= max_addr && max_addr - at >= NEAR_REACH ? at + NEAR_REACH : max_addr;
 	return range;
 }
 
@@ -115,13 +131,24 @@ static BOOL block_in_range(ULONG_PTR base, const NearRange *range)
 	return base >= range->low && base + BLOCK_SIZE <= range->high;
 }
 
-static NearBlock *block_with_room(const NearRange *range)
+static CaveBlock *block_with_room(const NearRange *range)
 {
 	int i;
 
 	for (i = 0; i < block_count; i++) {
-		if (near_blocks[i].used != FULL_BLOCK && block_in_range((ULONG_PTR)near_blocks[i].base, range))
-			return &near_blocks[i];
+		if (blocks[i].used != FULL_BLOCK && block_in_range((ULONG_PTR)blocks[i].base, range))
+			return &blocks[i];
+	}
+	return NULL;
+}
+
+static CaveBlock *far_block_with_room(void)
+{
+	int i;
+
+	for (i = 0; i < block_count; i++) {
+		if (blocks[i].is_far && blocks[i].used != FULL_BLOCK)
+			return &blocks[i];
 	}
 	return NULL;
 }
@@ -134,7 +161,7 @@ static BYTE *reserve_block(ULONG_PTR at)
 static BYTE *look_up(ULONG_PTR *up, const NearRange *range)
 {
 	MEMORY_BASIC_INFORMATION region;
-	ULONG_PTR end;
+	ULONG_PTR end, next;
 	BYTE *found = NULL;
 
 	if (!VirtualQuery((void *)*up, &region, sizeof region)) {
@@ -144,13 +171,15 @@ static BYTE *look_up(ULONG_PTR *up, const NearRange *range)
 	end = (ULONG_PTR)region.BaseAddress + region.RegionSize;
 	if (region.State == MEM_FREE && end >= *up + BLOCK_SIZE)
 		found = reserve_block(*up);
-	*up = (end + range->granularity - 1) & ~(range->granularity - 1);
+	next = (end + range->granularity - 1) & ~(range->granularity - 1);
+	*up = end <= *up || next < end ? range->high : next;
 	return found;
 }
 
 static BYTE *look_down(ULONG_PTR *down, const NearRange *range)
 {
 	MEMORY_BASIC_INFORMATION region;
+	ULONG_PTR base;
 	BYTE *found = NULL;
 
 	if (!VirtualQuery((void *)*down, &region, sizeof region)) {
@@ -159,30 +188,35 @@ static BYTE *look_down(ULONG_PTR *down, const NearRange *range)
 	}
 	if (region.State == MEM_FREE && region.RegionSize >= BLOCK_SIZE)
 		found = reserve_block(*down);
-	if (region.State == MEM_FREE)
-		*down -= range->granularity;
-	else
-		*down = (ULONG_PTR)region.AllocationBase - range->granularity;
+	base = region.State == MEM_FREE ? *down : (ULONG_PTR)region.AllocationBase;
+	*down = base >= range->granularity ? base - range->granularity : 0;
 	return found;
 }
 
 static BYTE *search_near(INT_PTR site, const NearRange *range)
 {
 	ULONG_PTR step = range->granularity;
-	ULONG_PTR down = ((ULONG_PTR)site & ~(step - 1)) - step;
+	ULONG_PTR aligned = (ULONG_PTR)site & ~(step - 1);
+	ULONG_PTR down = aligned >= step ? aligned - step : 0;
 	ULONG_PTR up = ((ULONG_PTR)site + step - 1) & ~(step - 1);
+	ULONG_PTR top = range->high >= BLOCK_SIZE ? ((range->high - BLOCK_SIZE) & ~(step - 1)) : 0;
 	BYTE *found = NULL;
-	int queries;
+	int queries, pick;
 
+	if (up < (ULONG_PTR)site)
+		up = range->high;
 	for (queries = 0; !found && queries < MAX_NEAR_QUERIES; queries++) {
-		BOOL can_up = up + BLOCK_SIZE <= range->high, can_down = down >= range->low;
+		BOOL can[3] = { up + BLOCK_SIZE <= range->high, down >= range->low, top >= range->low && top > up };
 
-		if (can_up && (!can_down || queries % 2 == 0))
-			found = look_up(&up, range);
-		else if (can_down)
-			found = look_down(&down, range);
-		else
+		for (pick = 0; pick < 3 && !can[(queries + pick) % 3]; pick++)
+			;
+		if (pick == 3)
 			break;
+		switch ((queries + pick) % 3) {
+		case 0: found = look_up(&up, range); break;
+		case 1: found = look_down(&down, range); break;
+		default: found = look_down(&top, range); break;
+		}
 	}
 	return found;
 }
@@ -204,14 +238,15 @@ static void remember_failure(INT_PTR site)
 		failed_regions[failed_count++] = (ULONG_PTR)site >> REGION_SHIFT;
 }
 
-static NearBlock *add_block(BYTE *base)
+static CaveBlock *add_block(BYTE *base, BOOL is_far)
 {
-	near_blocks[block_count].base = base;
-	near_blocks[block_count].used = 0;
-	return &near_blocks[block_count++];
+	blocks[block_count].base = base;
+	blocks[block_count].used = 0;
+	blocks[block_count].is_far = is_far;
+	return &blocks[block_count++];
 }
 
-static NearBlock *new_block(INT_PTR site, const NearRange *range)
+static CaveBlock *new_near_block(INT_PTR site, const NearRange *range)
 {
 	BYTE *base;
 
@@ -222,7 +257,17 @@ static NearBlock *new_block(INT_PTR site, const NearRange *range)
 		remember_failure(site);
 		return NULL;
 	}
-	return add_block(base);
+	return add_block(base, FALSE);
+}
+
+static CaveBlock *new_far_block(void)
+{
+	BYTE *base;
+
+	if (block_count == MAX_BLOCKS)
+		return NULL;
+	base = VirtualAlloc(NULL, BLOCK_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+	return base ? add_block(base, TRUE) : NULL;
 }
 
 static NearRange game_image_range(void)
@@ -242,6 +287,8 @@ void reserve_near_caves(void)
 	INT_PTR image = (INT_PTR)GetModuleHandleW(NULL);
 	NearRange range;
 
+	/* a mode switch may free near memory that was full in the previous mode */
+	failed_count = 0;
 	if (reserved_at_load)
 		return;
 	reserved_at_load = TRUE;
@@ -251,7 +298,7 @@ void reserve_near_caves(void)
 
 		if (!base)
 			break;
-		add_block(base);
+		add_block(base, FALSE);
 	}
 	blocks_at_load = block_count;
 	load_note_pending = blocks_at_load < BLOCKS_AT_LOAD;
@@ -276,12 +323,12 @@ Capacity cave_capacity(void)
 
 	for (i = 0; i < block_count; i++) {
 		for (page = 0; page < BLOCK_PAGES; page++)
-			used += (int)((near_blocks[i].used >> page) & 1);
+			used += (int)((blocks[i].used >> page) & 1);
 	}
 	return (Capacity){ used, block_count * BLOCK_PAGES, MAX_BLOCKS * BLOCK_PAGES };
 }
 
-static BYTE *take_page(NearBlock *block)
+static BYTE *take_page(CaveBlock *block)
 {
 	unsigned page = 0;
 	BYTE *start;
@@ -294,13 +341,20 @@ static BYTE *take_page(NearBlock *block)
 	return start;
 }
 
-static BYTE *allocate_near(INT_PTR site)
+static BYTE *allocate_cave(INT_PTR site, BOOL *is_far)
 {
 	NearRange range = near_range(site);
-	NearBlock *block = block_with_room(&range);
+	CaveBlock *block = block_with_room(&range);
 
+	*is_far = FALSE;
 	if (!block)
-		block = new_block(site, &range);
+		block = new_near_block(site, &range);
+	if (!block) {
+		block = far_block_with_room();
+		if (!block)
+			block = new_far_block();
+		*is_far = block != NULL;
+	}
 	return block ? take_page(block) : NULL;
 }
 
@@ -309,9 +363,10 @@ static void give_back_page(BYTE *start)
 	int i;
 
 	for (i = 0; i < block_count; i++) {
-		if (start >= near_blocks[i].base && start < near_blocks[i].base + BLOCK_SIZE) {
+		if (start >= blocks[i].base && start < blocks[i].base + BLOCK_SIZE) {
 			VirtualFree(start, CAVE_ROOM, MEM_DECOMMIT);
-			near_blocks[i].used &= ~(1u << (unsigned)((start - near_blocks[i].base) / CAVE_ROOM));
+			blocks[i].used &= ~(1u << (unsigned)((start - blocks[i].base) / CAVE_ROOM));
+			break;
 		}
 	}
 }
@@ -339,11 +394,11 @@ static int run_assembler(lua_State *L)
 	AssembleCall *call = lua_touserdata(L, 2);
 
 	if (call->allocate) {
-		call->start = allocate_near(call->site);
+		call->start = allocate_cave(call->site, &call->is_far);
 		call->out = call->start;
 	}
 	if (call->start)
-		call->why = assembler(L, 1, call->site, (INT_PTR)call->start, call->out, call->room, call->image);
+		call->why = assembler(L, 1, call->site, (INT_PTR)call->start, call->out, call->room, call->standalone, call->image);
 	return 0;
 }
 
@@ -364,11 +419,14 @@ static int assemble_safely(lua_State *L, int spec, AssembleCall *call)
 		lua_pushliteral(L, "the cave table raised an error");
 	}
 	if (!failed && !call->start) {
-		lua_pushliteral(L, "no free memory near the game's code for the cave");
+		lua_pushliteral(L, "no free memory for the cave");
 		return CAVE_NO_MEMORY;
 	}
 	if (!failed && call->why) {
-		lua_pushstring(L, call->why);
+		if (call->is_far && strstr(call->why, "out of rel32 reach of the cave"))
+			lua_pushfstring(L, "%s (no free memory near the game's code, so the cave fell back to far memory)", call->why);
+		else
+			lua_pushstring(L, call->why);
 		failed = 1;
 	}
 	if (failed)
@@ -378,7 +436,7 @@ static int assemble_safely(lua_State *L, int spec, AssembleCall *call)
 
 static int build_asm_cave(lua_State *L, INT_PTR site, int spec, PreparedCave *cave)
 {
-	AssembleCall call = { site, TRUE, NULL, NULL, CAVE_ROOM, &cave->image, NULL };
+	AssembleCall call = { site, TRUE, FALSE, FALSE, NULL, NULL, CAVE_ROOM, &cave->image, NULL };
 	int result = assemble_safely(L, spec, &call);
 
 	cave->site = site;
@@ -423,16 +481,20 @@ void release_prepared_caves(void)
 		free_prepared(&prepared[--prepared_count]);
 }
 
-static char *echo_text(const char *name, const PreparedCave *cave)
+static char *build_echo_text(const char *name, INT_PTR site, BYTE *start, const AssembledCave *image)
 {
-	const char *listing = cave->image.listing ? cave->image.listing : "";
+	const char *listing = image->listing ? image->listing : "";
 	size_t size = strlen(listing) + HEADER_SIZE + strlen(name), used;
 	char *text = HeapAlloc(GetProcessHeap(), 0, size);
 
 	if (!text)
 		return NULL;
-	_snprintf_s(text, size, _TRUNCATE, "cave %s at 0x%llx -> 0x%llx, %u bytes\n%s", name, (UINT64)cave->site, (UINT64)(ULONG_PTR)cave->start,
-		(unsigned)cave->image.code, listing);
+	if (site)
+		_snprintf_s(text, size, _TRUNCATE, "cave %s at 0x%llx -> 0x%llx, %u bytes\n%s", name, (UINT64)site,
+			(UINT64)(ULONG_PTR)start, (unsigned)image->code, listing);
+	else
+		_snprintf_s(text, size, _TRUNCATE, "proc %s at 0x%llx, %u bytes\n%s", name, (UINT64)(ULONG_PTR)start,
+			(unsigned)image->code, listing);
 	used = strlen(text);
 	while (used > 0 && text[used - 1] == '\n')
 		text[--used] = '\0';
@@ -457,7 +519,7 @@ int try_asm_cave(lua_State *L, INT_PTR site, int spec, const char *name, BYTE **
 		free_prepared(&cave);
 		return CAVE_REFUSED;
 	}
-	set_cave_listing(site, echo_text(name, &cave), cave.image.lines);
+	set_cave_listing(site, build_echo_text(name, cave.site, cave.start, &cave.image), cave.image.lines);
 	cave.image.lines = NULL;
 	free_listing(&cave.image);
 	*start = cave.start;
@@ -474,7 +536,7 @@ const char *compare_asm_cave(lua_State *L, INT_PTR site, int spec)
 	static BYTE copy[CAVE_ROOM];
 	BYTE *start = cave_start(site);
 	AssembledCave image;
-	AssembleCall call = { site, FALSE, start, copy, sizeof copy, &image, NULL };
+	AssembleCall call = { site, FALSE, FALSE, FALSE, start, copy, sizeof copy, &image, NULL };
 
 	if (!start)
 		return different_change;
@@ -484,6 +546,101 @@ const char *compare_asm_cave(lua_State *L, INT_PTR site, int spec)
 	if (image.total != cave_length(site) || !same_part(copy, start, 0, image.code) || !same_part(copy, start, image.code + JUMP_BACK_SIZE, image.total))
 		return different_change;
 	return NULL;
+}
+
+static Proc *find_proc(INT_PTR start)
+{
+	int i, count = (int)proc_count;
+
+	for (i = 0; i < count; i++) {
+		if ((INT_PTR)procs[i].start == start)
+			return &procs[i];
+	}
+	return NULL;
+}
+
+int try_asm_proc(lua_State *L, int owner, const char *name, int spec, BYTE **start)
+{
+	INT_PTR anchor = (INT_PTR)GetModuleHandleW(NULL);
+	AssembledCave image;
+	AssembleCall call = { anchor, TRUE, FALSE, TRUE, NULL, NULL, CAVE_ROOM, &image, NULL };
+	DWORD old;
+	int result;
+	Proc *proc;
+
+	if (proc_count == MAX_PROCS) {
+		lua_pushliteral(L, "at most 256 procs per game session");
+		return CAVE_REFUSED;
+	}
+	result = assemble_safely(L, spec, &call);
+	if (result != CAVE_OK) {
+		if (call.start)
+			give_back_page(call.start);
+		return result;
+	}
+	VirtualProtect(call.start, image.total, PAGE_EXECUTE_READ, &old);
+	FlushInstructionCache(GetCurrentProcess(), call.start, image.total);
+	proc = &procs[proc_count];
+	proc->start = call.start;
+	proc->code = image.code;
+	proc->total = image.total;
+	proc->owner = owner;
+	strcpy_s(proc->name, sizeof proc->name, name);
+	proc->listing = build_echo_text(name, 0, call.start, &image);
+	proc->lines = image.lines;
+	image.lines = NULL;
+	free_listing(&image);
+	_WriteBarrier();
+	proc_count++;
+	*start = call.start;
+	return CAVE_OK;
+}
+
+const char *compare_asm_proc(lua_State *L, BYTE *start, int spec)
+{
+	static BYTE copy[CAVE_ROOM];
+	const Proc *proc = find_proc((INT_PTR)start);
+	AssembledCave image;
+	AssembleCall call = { 0, FALSE, FALSE, TRUE, start, copy, sizeof copy, &image, NULL };
+
+	if (!proc)
+		return different_change;
+	if (assemble_safely(L, spec, &call) != CAVE_OK)
+		return lua_tostring(L, -1);
+	free_listing(&image);
+	if (image.total != proc->total || memcmp(copy, start, image.total) != 0)
+		return different_change;
+	return NULL;
+}
+
+const char *proc_listing(INT_PTR start)
+{
+	const Proc *proc = find_proc(start);
+
+	return proc ? proc->listing : NULL;
+}
+
+BOOL describe_proc_code(ULONG_PTR address, char *out, size_t size)
+{
+	int i, count = (int)proc_count;
+
+	for (i = 0; i < count; i++) {
+		const Proc *proc = &procs[i];
+		size_t offset;
+		const CaveLine *line;
+
+		if (address < (ULONG_PTR)proc->start || address >= (ULONG_PTR)proc->start + proc->total)
+			continue;
+		if (!out)
+			return TRUE;
+		offset = address - (ULONG_PTR)proc->start;
+		_snprintf_s(out, size, _TRUNCATE, "Plus proc %s/%s, +0x%llx", owner_name(proc->owner), proc->name, (unsigned long long)offset);
+		line = cave_line_at(proc->lines, offset);
+		if (line)
+			append_cave_line(out, size, proc->start, line);
+		return TRUE;
+	}
+	return FALSE;
 }
 
 static int l_code_cave(lua_State *L)

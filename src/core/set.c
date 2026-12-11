@@ -4,7 +4,7 @@
 
 #define HASH_MULTIPLIER 0x9E3779B97F4A7C15ull
 
-enum { FIRST_SLOTS = 64, FIRST_SHIFT = 58, SLOTS_INDEX = 1 };
+enum { FIRST_SLOTS = 64, FIRST_SHIFT = 58, SLOTS_INDEX = 1, MAX_PLAIN_KEY = 16777215 };
 
 _Static_assert(FIRST_SLOTS == 1 << (64 - FIRST_SHIFT), "the hash fills the first table");
 
@@ -50,8 +50,18 @@ static int refuse(lua_State *L, const char *why)
 static UINT64 key_at(lua_State *L, int index, BOOL *valid)
 {
 	const TypedValue *value = to_value(L, index);
+	lua_Number number;
 
-	*valid = value && (value->type == VALUE_POINTER || value->type == VALUE_INT64 || value->type == VALUE_UINT64);
+	if (lua_type(L, index) == LUA_TNUMBER) {
+		number = lua_tonumber(L, index);
+		*valid = number >= 1 && number <= MAX_PLAIN_KEY && number == (lua_Number)(INT64)number;
+		return *valid ? (UINT64)(INT64)number : 0;
+	}
+	if (value && value->type == VALUE_INT32) {
+		*valid = TRUE;
+		return (UINT64)(UINT32)value->int32;
+	}
+	*valid = value && (value->type == VALUE_POINTER || value->type == VALUE_UINT32 || value->type == VALUE_INT64 || value->type == VALUE_UINT64);
 	return *valid ? (UINT64)value_to_integer(value) : 0;
 }
 
@@ -119,7 +129,7 @@ static int l_fill(lua_State *L)
 		return refuse(L, lua_pushfstring(L, "at most %d values", SET_MEMBERS));
 	bad = first_bad_value(L, count);
 	if (bad)
-		return refuse(L, lua_pushfstring(L, "value %d is not a pointer, int64 or uint64", bad));
+		return refuse(L, lua_pushfstring(L, "value %d is not a pointer, int32, uint32, int64, uint64 or whole number 1..16777215", bad));
 	replace_content(L, 1, set, count);
 	lua_pushboolean(L, 1);
 	return 1;
